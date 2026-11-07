@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: wesclass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./scripts:/scripts:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d wesclass"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build: .
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgres://postgres:postgres@db:5432/wesclass
+      BIND_ADDR: 0.0.0.0:8080
+      JWT_SECRET: ${JWT_SECRET:-dev-only-insecure-jwt-secret-change-me}
+      DEV_AUTH_ENABLED: "true"
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-admin@wesclass.dev}
+      RUN_WORKERS: "true"
+      LOG_FORMAT: ${LOG_FORMAT:-pretty}
+      SEOUL_OPEN_API_KEY: ${SEOUL_OPEN_API_KEY:-}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+      TICKET_SIGNING_KEY: ${TICKET_SIGNING_KEY:-}
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
