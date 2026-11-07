@@ -60,7 +60,7 @@ api PUT /api/v1/organizer/profile "$ORGANIZER_TOKEN" \
     '{"organization_name":"Smoke Test Events","contact_email":"smoke@wesclass.dev"}' >/dev/null
 
 # Start soon so the event-day check-in window is open during the smoke test.
-START_AT="$(date -u -d '+10 minutes' '+%Y-%m-%dT%H:%M:%SZ')"
+START_AT="$(date -u -d '+30 minutes' '+%Y-%m-%dT%H:%M:%SZ')"
 END_AT="$(date -u -d '+3 hours' '+%Y-%m-%dT%H:%M:%SZ')"
 
 echo "==> Creating and publishing an event"

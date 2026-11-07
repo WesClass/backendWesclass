@@ -48,7 +48,7 @@ curl http://localhost:8080/api/v1/events
 
 ### Option B — local Rust + PostgreSQL
 
-Requirements: Rust 1.85+ (2024 edition), PostgreSQL 16+.
+Requirements: Rust 1.88+ (2024 edition), PostgreSQL 16+.
 
 ```bash
 cp .env.example .env
