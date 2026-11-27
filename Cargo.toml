@@ -17,11 +17,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4"
+hmac = "0.12"
 jsonwebtoken = "9.3"
 quick-xml = { version = "0.37", features = ["serialize"] }
 rand = "0.8"

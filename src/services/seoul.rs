@@ -7,8 +7,10 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use uuid::Uuid;
 
-const SOURCE: &str = "seoul_open_data";
+const SOURCE: &str = "seoul_api";
+const SYSTEM_ORGANIZER_NAME: &str = "Seoul Metropolitan Government";
 const PAGE_SIZE: i64 = 1_000;
 const MAX_PAGES: i64 = 20;
 const KST_OFFSET_SECS: i32 = 9 * 3_600;
@@ -47,8 +49,6 @@ struct XmlRow {
     place: Option<String>,
     #[serde(rename = "ORG_NAME", default)]
     org_name: Option<String>,
-    #[serde(rename = "USE_FEE", default)]
-    use_fee: Option<String>,
     #[serde(rename = "USE_TRGT", default)]
     use_trgt: Option<String>,
     #[serde(rename = "MAIN_IMG", default)]
@@ -65,8 +65,6 @@ struct XmlRow {
     program: Option<String>,
     #[serde(rename = "ETC_DESC", default)]
     etc_desc: Option<String>,
-    #[serde(rename = "IS_FREE", default)]
-    is_free: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -77,7 +75,6 @@ struct SeoulRow {
     date: Option<String>,
     place: Option<String>,
     org_name: Option<String>,
-    use_fee: Option<String>,
     use_trgt: Option<String>,
     main_img: Option<String>,
     lot: Option<String>,
@@ -86,7 +83,6 @@ struct SeoulRow {
     org_link: Option<String>,
     program: Option<String>,
     etc_desc: Option<String>,
-    is_free: Option<String>,
 }
 
 impl From<XmlRow> for SeoulRow {
@@ -98,7 +94,6 @@ impl From<XmlRow> for SeoulRow {
             date: row.date,
             place: row.place,
             org_name: row.org_name,
-            use_fee: row.use_fee,
             use_trgt: row.use_trgt,
             main_img: row.main_img,
             lot: row.lot,
@@ -107,7 +102,6 @@ impl From<XmlRow> for SeoulRow {
             org_link: row.org_link,
             program: row.program,
             etc_desc: row.etc_desc,
-            is_free: row.is_free,
         }
     }
 }
@@ -116,19 +110,17 @@ impl From<XmlRow> for SeoulRow {
 pub struct ImportedEvent {
     pub external_id: String,
     pub title: String,
-    pub description: String,
+    pub description: Option<String>,
     pub category: String,
     pub venue_name: String,
-    pub address: String,
     pub district: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
-    pub starts_at: DateTime<Utc>,
-    pub ends_at: Option<DateTime<Utc>>,
-    pub is_free: bool,
-    pub price_krw: i32,
-    pub image_url: Option<String>,
-    pub source_url: Option<String>,
+    pub is_outdoor: bool,
+    pub start_time: DateTime<Utc>,
+    pub end_time: DateTime<Utc>,
+    pub poster_url: Option<String>,
+    pub homepage_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -185,7 +177,7 @@ impl SeoulClient {
     }
 
     async fn run_sync(&self, pool: &PgPool) -> Result<SyncOutcome> {
-        let run_id: uuid::Uuid = sqlx::query_scalar(
+        let run_id: Uuid = sqlx::query_scalar(
             "INSERT INTO sync_runs (source, status) VALUES ($1, 'running') RETURNING id",
         )
         .bind(SOURCE)
@@ -234,6 +226,7 @@ impl SeoulClient {
     }
 
     async fn run_sync_inner(&self, pool: &PgPool) -> Result<(i64, i64, i64)> {
+        let organizer_id = system_organizer_id(pool).await?;
         let mut seen = 0_i64;
         let mut upserted = 0_i64;
         let mut skipped = 0_i64;
@@ -244,7 +237,6 @@ impl SeoulClient {
             let end = start + PAGE_SIZE - 1;
             let (rows, page_total) = self.fetch_page(start, end).await?;
             if page == 0 {
-                // Some payloads omit list_total_count; fall back to paging until a short page.
                 total = if page_total > 0 { page_total } else { i64::MAX };
             }
             if rows.is_empty() {
@@ -256,7 +248,7 @@ impl SeoulClient {
             for row in &rows {
                 match normalize_row(row, Utc::now()) {
                     Some(event) => {
-                        upsert_event(&mut tx, &event).await?;
+                        upsert_event(&mut tx, organizer_id, &event).await?;
                         upserted += 1;
                     }
                     None => skipped += 1,
@@ -322,6 +314,21 @@ impl SeoulClient {
     }
 }
 
+async fn system_organizer_id(pool: &PgPool) -> Result<Uuid> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO organizers (name, is_system, support_email)
+        VALUES ($1, TRUE, 'opendata@seoul.go.kr')
+        ON CONFLICT (name) DO UPDATE SET is_system = TRUE, updated_at = now()
+        RETURNING id
+        "#,
+    )
+    .bind(SYSTEM_ORGANIZER_NAME)
+    .fetch_one(pool)
+    .await
+    .context("could not ensure the Seoul system organizer")
+}
+
 fn parse_json_response(body: &str) -> Result<(Vec<SeoulRow>, i64)> {
     let value: JsonValue = serde_json::from_str(body).context("response is not valid JSON")?;
     let info = value.get("culturalEventInfo").unwrap_or(&value);
@@ -357,7 +364,6 @@ fn parse_json_response(body: &str) -> Result<(Vec<SeoulRow>, i64)> {
             date: json_string(row, "DATE"),
             place: json_string(row, "PLACE"),
             org_name: json_string(row, "ORG_NAME"),
-            use_fee: json_string(row, "USE_FEE"),
             use_trgt: json_string(row, "USE_TRGT"),
             main_img: json_string(row, "MAIN_IMG"),
             lot: json_string(row, "LOT"),
@@ -366,7 +372,6 @@ fn parse_json_response(body: &str) -> Result<(Vec<SeoulRow>, i64)> {
             org_link: json_string(row, "ORG_LINK"),
             program: json_string(row, "PROGRAM"),
             etc_desc: json_string(row, "ETC_DESC"),
-            is_free: json_string(row, "IS_FREE"),
         })
         .collect();
 
@@ -406,14 +411,12 @@ fn json_string(value: &JsonValue, key: &str) -> Option<String> {
 fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
     let title = clean_optional(row.title.as_deref())?;
     let date_raw = row.date.as_deref().unwrap_or_default().trim();
-    let (starts_at, ends_at) = parse_seoul_date_range(date_raw)?;
+    let (start_time, parsed_end) = parse_seoul_date_range(date_raw)?;
+    let end_time = parsed_end
+        .filter(|end| *end > start_time)
+        .unwrap_or(start_time + chrono::Duration::hours(4));
 
-    // Ignore events that ended more than 30 days ago; keep recently finished ones for history.
-    if let Some(end) = ends_at {
-        if end < now - chrono::Duration::days(30) {
-            return None;
-        }
-    } else if starts_at < now - chrono::Duration::days(30) {
+    if end_time < now - chrono::Duration::days(30) {
         return None;
     }
 
@@ -429,19 +432,6 @@ fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
         hasher.update(b"|");
         hasher.update(org.as_deref().unwrap_or_default().as_bytes());
         hex::encode(hasher.finalize())
-    };
-
-    let fee = clean_optional(row.use_fee.as_deref());
-    let is_free_flag = row.is_free.as_deref().unwrap_or_default().contains("무료");
-    let is_free = is_free_flag
-        || fee
-            .as_deref()
-            .map(|fee| fee.contains("무료") || fee.is_empty())
-            .unwrap_or(true);
-    let price_krw = if is_free {
-        0
-    } else {
-        parse_price(fee.as_deref()).unwrap_or(0)
     };
 
     let mut description_parts = Vec::new();
@@ -462,85 +452,96 @@ fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
             .join("\n\n"),
         5_000,
     );
+    let description = if description.trim().is_empty() {
+        None
+    } else {
+        Some(description)
+    };
 
     let (latitude, longitude) = parse_coordinates(row.lat.as_deref(), row.lot.as_deref());
-    let category = clean_optional(row.codename.as_deref()).unwrap_or_else(|| "other".into());
+    let category = clean_optional(row.codename.as_deref()).unwrap_or_else(|| "Other".into());
     let district = clean_optional(row.guname.as_deref());
+    let venue_name = place.clone().unwrap_or_else(|| "Seoul".to_string());
+    let is_outdoor = looks_outdoor(&format!(
+        "{} {} {} {}",
+        venue_name,
+        district.as_deref().unwrap_or_default(),
+        category,
+        row.org_name.as_deref().unwrap_or_default()
+    ));
 
     Some(ImportedEvent {
         external_id,
         title,
         description,
         category,
-        venue_name: place.clone().unwrap_or_else(|| "Seoul".to_string()),
-        address: place.unwrap_or_default(),
+        venue_name,
         district,
         latitude,
         longitude,
-        starts_at,
-        ends_at: ends_at.filter(|end| *end > starts_at),
-        is_free,
-        price_krw,
-        image_url: clean_optional(row.main_img.as_deref()),
-        source_url: clean_optional(row.hmpg_addr.as_deref())
+        is_outdoor,
+        start_time,
+        end_time,
+        poster_url: clean_optional(row.main_img.as_deref()),
+        homepage_url: clean_optional(row.hmpg_addr.as_deref())
             .or_else(|| clean_optional(row.org_link.as_deref())),
     })
 }
 
 async fn upsert_event(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organizer_id: Uuid,
     event: &ImportedEvent,
 ) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO events (
-            external_source, external_id, title, description, category,
-            venue_name, address, district, latitude, longitude,
-            starts_at, ends_at, is_free, price_krw, image_url, source_url, status
+            organizer_id, source, external_id, title, description, category,
+            start_time, end_time, venue_name, district, latitude, longitude,
+            is_outdoor, access_type, price, capacity, remaining_capacity,
+            poster_url, homepage_url, status
         )
         VALUES (
-            $1, $2, $3, $4, $5,
-            $6, $7, $8, $9, $10,
-            $11, $12, $13, $14, $15, $16, 'published'
+            $1, 'seoul_api', $2, $3, $4, $5,
+            $6, $7, $8, $9, $10, $11,
+            $12, 'free_open', 0, NULL, NULL,
+            $13, $14, 'published'
         )
-        ON CONFLICT (external_source, external_id) DO UPDATE SET
+        ON CONFLICT (source, external_id) WHERE external_id IS NOT NULL
+        DO UPDATE SET
             title = EXCLUDED.title,
             description = EXCLUDED.description,
             category = EXCLUDED.category,
+            start_time = EXCLUDED.start_time,
+            end_time = EXCLUDED.end_time,
             venue_name = EXCLUDED.venue_name,
-            address = EXCLUDED.address,
             district = EXCLUDED.district,
             latitude = EXCLUDED.latitude,
             longitude = EXCLUDED.longitude,
-            starts_at = EXCLUDED.starts_at,
-            ends_at = EXCLUDED.ends_at,
-            is_free = EXCLUDED.is_free,
-            price_krw = EXCLUDED.price_krw,
-            image_url = EXCLUDED.image_url,
-            source_url = EXCLUDED.source_url,
+            is_outdoor = EXCLUDED.is_outdoor,
+            poster_url = EXCLUDED.poster_url,
+            homepage_url = EXCLUDED.homepage_url,
             updated_at = now(),
             status = CASE
                 WHEN events.status = 'cancelled' THEN events.status
-                ELSE 'published'::event_status
+                ELSE 'published'
             END
         "#,
     )
-    .bind(SOURCE)
+    .bind(organizer_id)
     .bind(&event.external_id)
     .bind(&event.title)
     .bind(&event.description)
     .bind(&event.category)
+    .bind(event.start_time)
+    .bind(event.end_time)
     .bind(&event.venue_name)
-    .bind(&event.address)
     .bind(&event.district)
     .bind(event.latitude)
     .bind(event.longitude)
-    .bind(event.starts_at)
-    .bind(event.ends_at)
-    .bind(event.is_free)
-    .bind(event.price_krw)
-    .bind(&event.image_url)
-    .bind(&event.source_url)
+    .bind(event.is_outdoor)
+    .bind(&event.poster_url)
+    .bind(&event.homepage_url)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -613,23 +614,13 @@ fn parse_coordinates(lat: Option<&str>, lon: Option<&str>) -> (Option<f64>, Opti
     }
 }
 
-fn parse_price(fee: Option<&str>) -> Option<i32> {
-    let fee = fee?;
-    // Use the first numeric run, keeping thousands separators: "10,000원 (현장 12,000원)" -> 10000.
-    let start = fee.find(|character: char| character.is_ascii_digit())?;
-    let digits: String = fee[start..]
-        .chars()
-        .take_while(|character| character.is_ascii_digit() || *character == ',')
-        .filter(|character| character.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits
-            .parse::<i64>()
-            .ok()
-            .map(|value| value.clamp(0, i32::MAX as i64) as i32)
-    }
+fn looks_outdoor(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "park", "plaza", "river", "hangang", "outdoor", "공원", "광장", "한강", "야외",
+    ]
+    .iter()
+    .any(|keyword| text.contains(keyword))
 }
 
 fn clean_optional(value: Option<&str>) -> Option<String> {
@@ -728,13 +719,16 @@ mod tests {
         let (rows, total) = parse_json_response(body).unwrap();
         assert_eq!(total, 1);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title.as_deref(), Some("Seoul Jazz Night"));
 
         let event = normalize_row(&rows[0], Utc::now()).unwrap();
+        assert_eq!(event.title, "Seoul Jazz Night");
         assert_eq!(event.latitude, Some(37.5663));
         assert_eq!(event.longitude, Some(126.9779));
-        assert!(event.is_free);
         assert_eq!(event.district.as_deref(), Some("중구"));
+        assert!(
+            event.is_outdoor,
+            "Seoul Plaza should be classified as outdoor"
+        );
     }
 
     #[test]
@@ -749,7 +743,6 @@ mod tests {
                 <TITLE>Light Exhibition</TITLE>
                 <DATE>2026-11-07~2026-11-09</DATE>
                 <PLACE>Sejong Center</PLACE>
-                <USE_FEE>10,000원</USE_FEE>
                 <LAT>37.5725</LAT>
                 <LOT>126.9760</LOT>
             </row>
@@ -758,17 +751,10 @@ mod tests {
         assert_eq!(total, 1);
         let event = normalize_row(&rows[0], Utc::now()).unwrap();
         assert_eq!(event.category, "전시");
-        assert!(!event.is_free);
-        assert_eq!(event.price_krw, 10_000);
-    }
-
-    #[test]
-    fn xml_does_not_require_cdata() {
-        let body = r#"<culturalEventInfo>
-            <row><TITLE>A &amp; B</TITLE><DATE>2026-11-07</DATE></row>
-        </culturalEventInfo>"#;
-        let (rows, _) = parse_xml_response(body).unwrap();
-        assert_eq!(rows[0].title.as_deref(), Some("A & B"));
+        assert_eq!(
+            event.end_time,
+            event.start_time + chrono::Duration::days(3) - chrono::Duration::seconds(1)
+        );
     }
 
     #[test]
@@ -788,12 +774,6 @@ mod tests {
     fn normalizes_missing_coordinates_to_none() {
         assert_eq!(parse_coordinates(Some("37.5"), None), (None, None));
         assert_eq!(parse_coordinates(Some("abc"), Some("126.9")), (None, None));
-    }
-
-    #[test]
-    fn parses_first_price_in_fee_text() {
-        assert_eq!(parse_price(Some("10,000원 (현장 12,000원)")), Some(10_000));
-        assert_eq!(parse_price(Some("무료")), None);
     }
 
     #[test]

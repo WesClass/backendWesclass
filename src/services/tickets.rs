@@ -1,310 +1,213 @@
-use anyhow::{Context, Result, bail};
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
 use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
+use serde::Serialize;
+use sha2::Sha256;
 use uuid::Uuid;
 
-pub const QR_ALGORITHM: &str = "Ed25519";
-pub const MIN_TTL_SECS: i64 = 30;
-pub const MAX_TTL_SECS: i64 = 300;
-pub const CLOCK_SKEW_SECS: i64 = 60;
-pub const TOKEN_VERSION: u8 = 1;
+pub const QR_ALGORITHM: &str = "HMAC-SHA256";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QrPayload {
-    /// Token format version.
-    pub v: u8,
-    /// Ticket id.
-    pub tid: Uuid,
-    /// Event id.
-    pub eid: Uuid,
-    /// Issued-at (unix seconds).
-    pub iat: i64,
-    /// Expiry (unix seconds).
-    pub exp: i64,
-    /// Unique token id, useful for audit/replay analysis.
-    pub jti: Uuid,
-}
+type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum QrVerifyError {
-    #[error("malformed ticket token")]
-    Malformed,
-    #[error("invalid ticket signature")]
-    BadSignature,
-    #[error("ticket token has expired")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrCheck {
+    /// The code matches the current window or one adjacent window.
+    Valid { counter: i64 },
+    /// The code was valid for a window older than the allowed skew.
     Expired,
-    #[error("ticket token is not valid yet")]
-    NotYetValid,
-    #[error("unsupported ticket token version")]
-    UnsupportedVersion,
+    /// Signature/ticket id did not match.
+    Invalid,
+    /// Token was not in `ticket_id:hex_code` form.
+    Malformed,
 }
 
-/// Ed25519 ticket signer.
-///
-/// Only the public half is sent to gate devices. The private seed is configured through
-/// `TICKET_SIGNING_KEY` (base64url, standard base64, or hex) or deterministically derived
-/// from `JWT_SECRET` for local development.
-#[derive(Clone)]
-pub struct TicketSigner {
-    signing_key: SigningKey,
-    verifying_key: VerifyingKey,
-    key_id: String,
-    default_ttl_secs: i64,
+pub fn generate_ticket_secret() -> String {
+    let mut bytes = [0_u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
-impl TicketSigner {
-    pub fn new(seed: [u8; 32], default_ttl_secs: i64) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_key = signing_key.verifying_key();
-        let digest = Sha256::digest(verifying_key.as_bytes());
-        let key_id = hex::encode(&digest[..8]);
-
-        Self {
-            signing_key,
-            verifying_key,
-            key_id,
-            default_ttl_secs: default_ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS),
-        }
-    }
-
-    pub fn from_config(
-        encoded_key: Option<&str>,
-        jwt_secret: &str,
-        default_ttl_secs: i64,
-    ) -> Result<Self> {
-        let seed = match encoded_key {
-            Some(encoded) => decode_seed(encoded)?,
-            None => {
-                tracing::warn!(
-                    "TICKET_SIGNING_KEY is not set; deriving a ticket signing key from JWT_SECRET"
-                );
-                let mut hasher = Sha256::new();
-                hasher.update(b"wesclass-ticket-signer:");
-                hasher.update(jwt_secret.as_bytes());
-                let digest = hasher.finalize();
-                let mut seed = [0_u8; 32];
-                seed.copy_from_slice(&digest);
-                seed
-            }
-        };
-        Ok(Self::new(seed, default_ttl_secs))
-    }
-
-    pub fn generate_for_tests(default_ttl_secs: i64) -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        Self::new(signing_key.to_bytes(), default_ttl_secs)
-    }
-
-    /// Returns `(token, expires_at)`.
-    pub fn issue(
-        &self,
-        ticket_id: Uuid,
-        event_id: Uuid,
-        ttl_secs: Option<i64>,
-    ) -> (String, DateTime<Utc>) {
-        let now = Utc::now();
-        let ttl = ttl_secs
-            .unwrap_or(self.default_ttl_secs)
-            .clamp(MIN_TTL_SECS, MAX_TTL_SECS);
-        let expires_at = now + chrono::Duration::seconds(ttl);
-        let payload = QrPayload {
-            v: TOKEN_VERSION,
-            tid: ticket_id,
-            eid: event_id,
-            iat: now.timestamp(),
-            exp: expires_at.timestamp(),
-            jti: Uuid::new_v4(),
-        };
-        let payload_bytes =
-            serde_json::to_vec(&payload).expect("QR payload is always serializable");
-        let signature = self.signing_key.sign(&payload_bytes);
-        let token = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(&payload_bytes),
-            URL_SAFE_NO_PAD.encode(signature.to_bytes())
-        );
-        (token, expires_at)
-    }
-
-    pub fn verify(&self, token: &str, now: DateTime<Utc>) -> Result<QrPayload, QrVerifyError> {
-        let (payload_b64, signature_b64) = token.split_once('.').ok_or(QrVerifyError::Malformed)?;
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| QrVerifyError::Malformed)?;
-        let signature_bytes = URL_SAFE_NO_PAD
-            .decode(signature_b64)
-            .map_err(|_| QrVerifyError::Malformed)?;
-        let signature =
-            Signature::from_slice(&signature_bytes).map_err(|_| QrVerifyError::Malformed)?;
-
-        self.verifying_key
-            .verify(&payload_bytes, &signature)
-            .map_err(|_| QrVerifyError::BadSignature)?;
-
-        let payload: QrPayload =
-            serde_json::from_slice(&payload_bytes).map_err(|_| QrVerifyError::Malformed)?;
-        if payload.v != TOKEN_VERSION {
-            return Err(QrVerifyError::UnsupportedVersion);
-        }
-
-        let now = now.timestamp();
-        if payload.exp + CLOCK_SKEW_SECS < now {
-            return Err(QrVerifyError::Expired);
-        }
-        if payload.iat - CLOCK_SKEW_SECS > now {
-            return Err(QrVerifyError::NotYetValid);
-        }
-
-        Ok(payload)
-    }
-
-    pub fn public_key_base64(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.verifying_key.as_bytes())
-    }
-
-    pub fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    pub fn default_ttl_secs(&self) -> i64 {
-        self.default_ttl_secs
-    }
-
-    pub fn max_ttl_secs(&self) -> i64 {
-        MAX_TTL_SECS
-    }
+pub fn counter_at(time: DateTime<Utc>, period_secs: i64) -> i64 {
+    time.timestamp().div_euclid(period_secs.max(1))
 }
 
-pub fn hash_token(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+pub fn code_for(secret: &str, counter: i64) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(counter.to_string().as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
-fn decode_seed(encoded: &str) -> Result<[u8; 32]> {
-    let encoded = encoded.trim();
-    let bytes = if encoded.len() == 64 && encoded.chars().all(|c| c.is_ascii_hexdigit()) {
-        hex::decode(encoded).context("TICKET_SIGNING_KEY is not valid hex")?
-    } else {
-        URL_SAFE_NO_PAD
-            .decode(encoded)
-            .or_else(|_| STANDARD.decode(encoded))
-            .context("TICKET_SIGNING_KEY must be hex or base64")?
+pub fn token_for(ticket_id: Uuid, secret: &str, at: DateTime<Utc>, period_secs: i64) -> String {
+    let counter = counter_at(at, period_secs);
+    format!("{}:{}", ticket_id, code_for(secret, counter))
+}
+
+pub fn verify_token(
+    token: &str,
+    expected_ticket_id: Uuid,
+    secret: &str,
+    at: DateTime<Utc>,
+    period_secs: i64,
+) -> QrCheck {
+    let Some((ticket_id, code)) = token.trim().split_once(':') else {
+        return QrCheck::Malformed;
     };
-    if bytes.len() != 32 {
-        bail!(
-            "TICKET_SIGNING_KEY must decode to exactly 32 bytes (got {})",
-            bytes.len()
-        );
+    let Ok(ticket_id) = Uuid::parse_str(ticket_id.trim()) else {
+        return QrCheck::Malformed;
+    };
+    if ticket_id != expected_ticket_id {
+        return QrCheck::Invalid;
     }
-    let mut seed = [0_u8; 32];
-    seed.copy_from_slice(&bytes);
-    Ok(seed)
+    let Some(provided) = hex::decode(code.trim()).ok() else {
+        return QrCheck::Malformed;
+    };
+
+    let current = counter_at(at, period_secs);
+    for counter in (current - 1)..=(current + 1) {
+        if code_matches(secret, counter, &provided) {
+            return QrCheck::Valid { counter };
+        }
+    }
+    // Distinguish a stale-but-authentic code from a forged one so the gate UI
+    // can tell the attendee to refresh their QR instead of suspecting fraud.
+    for counter in (current - 10)..=(current + 10) {
+        if code_matches(secret, counter, &provided) {
+            return QrCheck::Expired;
+        }
+    }
+    QrCheck::Invalid
+}
+
+pub fn expires_at(at: DateTime<Utc>, period_secs: i64) -> DateTime<Utc> {
+    let period = period_secs.max(1);
+    let counter = counter_at(at, period);
+    DateTime::from_timestamp((counter + 2) * period, 0).unwrap_or(at)
+}
+
+#[derive(Debug, Serialize)]
+pub struct QrTokenView {
+    pub ticket_id: Uuid,
+    pub ticket_secret: String,
+    pub algorithm: &'static str,
+    pub period_secs: i64,
+    pub counter: i64,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub fn qr_token_view(
+    ticket_id: Uuid,
+    secret: &str,
+    at: DateTime<Utc>,
+    period_secs: i64,
+) -> QrTokenView {
+    QrTokenView {
+        ticket_id,
+        ticket_secret: secret.to_string(),
+        algorithm: QR_ALGORITHM,
+        period_secs,
+        counter: counter_at(at, period_secs),
+        token: token_for(ticket_id, secret, at, period_secs),
+        expires_at: expires_at(at, period_secs),
+    }
+}
+
+fn code_matches(secret: &str, counter: i64, provided: &[u8]) -> bool {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(counter.to_string().as_bytes());
+    mac.verify_slice(provided).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
-    fn signer() -> TicketSigner {
-        TicketSigner::new([7_u8; 32], 120)
-    }
+    const PERIOD: i64 = 15;
 
     #[test]
-    fn round_trip() {
-        let signer = signer();
+    fn generates_and_verifies_current_token() {
+        let secret = generate_ticket_secret();
         let ticket_id = Uuid::new_v4();
-        let event_id = Uuid::new_v4();
-        let (token, expires_at) = signer.issue(ticket_id, event_id, None);
-        assert!(expires_at > Utc::now());
-
-        let payload = signer.verify(&token, Utc::now()).unwrap();
-        assert_eq!(payload.tid, ticket_id);
-        assert_eq!(payload.eid, event_id);
-        assert_eq!(payload.v, TOKEN_VERSION);
-    }
-
-    #[test]
-    fn rejects_tampering() {
-        let signer = signer();
-        let (token, _) = signer.issue(Uuid::new_v4(), Uuid::new_v4(), None);
-        let mut tampered = token.into_bytes();
-        let index = tampered.len() / 2;
-        tampered[index] = if tampered[index] == b'a' { b'b' } else { b'a' };
-        let tampered = String::from_utf8(tampered).unwrap();
+        let now = Utc::now();
+        let token = token_for(ticket_id, &secret, now, PERIOD);
         assert!(matches!(
-            signer.verify(&tampered, Utc::now()),
-            Err(QrVerifyError::Malformed | QrVerifyError::BadSignature)
+            verify_token(&token, ticket_id, &secret, now, PERIOD),
+            QrCheck::Valid { .. }
         ));
     }
 
     #[test]
-    fn rejects_expired_tokens() {
-        let signer = signer();
-        let (token, _) = signer.issue(Uuid::new_v4(), Uuid::new_v4(), Some(30));
-        let future = Utc::now() + Duration::seconds(30 + CLOCK_SKEW_SECS + 1);
-        assert_eq!(signer.verify(&token, future), Err(QrVerifyError::Expired));
+    fn accepts_adjacent_windows_for_clock_skew() {
+        let secret = generate_ticket_secret();
+        let ticket_id = Uuid::new_v4();
+        let now = Utc::now();
+        let token = token_for(ticket_id, &secret, now, PERIOD);
+        let next = now + chrono::Duration::seconds(PERIOD);
+        let previous = now - chrono::Duration::seconds(PERIOD);
+        assert!(matches!(
+            verify_token(&token, ticket_id, &secret, next, PERIOD),
+            QrCheck::Valid { .. }
+        ));
+        assert!(matches!(
+            verify_token(&token, ticket_id, &secret, previous, PERIOD),
+            QrCheck::Valid { .. }
+        ));
     }
 
     #[test]
-    fn offline_verification_uses_scan_time() {
-        let signer = signer();
-        let issued_at = Utc::now();
-        let (token, _) = signer.issue(Uuid::new_v4(), Uuid::new_v4(), Some(30));
-        // Synced much later, but the handler scanned it while the token was fresh.
-        assert!(signer.verify(&token, issued_at).is_ok());
+    fn flags_stale_token_as_expired() {
+        let secret = generate_ticket_secret();
+        let ticket_id = Uuid::new_v4();
+        let now = Utc::now();
+        let token = token_for(ticket_id, &secret, now, PERIOD);
+        let later = now + chrono::Duration::seconds(PERIOD * 5);
         assert_eq!(
-            signer.verify(&token, issued_at + Duration::seconds(300)),
-            Err(QrVerifyError::Expired)
+            verify_token(&token, ticket_id, &secret, later, PERIOD),
+            QrCheck::Expired
         );
     }
 
     #[test]
-    fn rejects_tokens_from_another_key() {
-        let issuer = signer();
-        let verifier = TicketSigner::new([9_u8; 32], 120);
-        let (token, _) = issuer.issue(Uuid::new_v4(), Uuid::new_v4(), None);
+    fn rejects_wrong_ticket_secret_and_tampering() {
+        let secret = generate_ticket_secret();
+        let other = generate_ticket_secret();
+        let ticket_id = Uuid::new_v4();
+        let now = Utc::now();
+        let token = token_for(ticket_id, &secret, now, PERIOD);
+
         assert_eq!(
-            verifier.verify(&token, Utc::now()),
-            Err(QrVerifyError::BadSignature)
+            verify_token(&token, Uuid::new_v4(), &secret, now, PERIOD),
+            QrCheck::Invalid
+        );
+        assert_eq!(
+            verify_token(&token, ticket_id, &other, now, PERIOD),
+            QrCheck::Invalid
+        );
+        let tampered = format!("{}0", token);
+        assert_ne!(
+            verify_token(&tampered, ticket_id, &secret, now, PERIOD),
+            QrCheck::Valid {
+                counter: counter_at(now, PERIOD)
+            }
         );
     }
 
     #[test]
-    fn public_key_is_stable_and_32_bytes() {
-        let signer = signer();
-        let key = signer.public_key_base64();
-        let bytes = URL_SAFE_NO_PAD.decode(&key).unwrap();
-        assert_eq!(bytes.len(), 32);
-        assert_eq!(signer.key_id(), signer.key_id());
-        assert_eq!(key, signer.public_key_base64());
+    fn rejects_malformed_tokens() {
+        let now = Utc::now();
+        assert_eq!(
+            verify_token("nope", Uuid::new_v4(), "secret", now, PERIOD),
+            QrCheck::Malformed
+        );
     }
 
     #[test]
-    fn ttl_is_clamped() {
-        let signer = signer();
-        let (_, expires_at) = signer.issue(Uuid::new_v4(), Uuid::new_v4(), Some(99_999));
-        let ttl = (expires_at - Utc::now()).num_seconds();
-        assert!(ttl <= MAX_TTL_SECS + 1);
-        assert!(ttl >= MAX_TTL_SECS - 2);
-    }
-
-    #[test]
-    fn seed_accepts_hex_and_base64() {
-        let seed = [3_u8; 32];
-        assert_eq!(decode_seed(&hex::encode(seed)).unwrap(), seed);
-        assert_eq!(decode_seed(&URL_SAFE_NO_PAD.encode(seed)).unwrap(), seed);
-        assert!(decode_seed("too-short").is_err());
-    }
-
-    #[test]
-    fn hash_token_is_deterministic() {
-        assert_eq!(hash_token("abc"), hash_token("abc"));
-        assert_ne!(hash_token("abc"), hash_token("abd"));
+    fn secret_is_32_bytes_hex() {
+        let secret = generate_ticket_secret();
+        assert_eq!(secret.len(), 64);
+        assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

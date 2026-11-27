@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::services::notifications;
 use crate::services::seoul::SeoulClient;
 use crate::services::weather;
 use crate::state::AppState;
@@ -14,8 +13,7 @@ pub fn spawn(state: AppState) {
     }
 
     tokio::spawn(seoul_sync_loop(state.clone()));
-    tokio::spawn(weather_loop(state.clone()));
-    tokio::spawn(notification_loop(state));
+    tokio::spawn(weather_loop(state));
 }
 
 async fn seoul_sync_loop(state: AppState) {
@@ -54,35 +52,14 @@ async fn weather_loop(state: AppState) {
     );
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
-        match weather::refresh_due(&state.db, &state.http, &state.config.open_meteo_base).await {
+        match weather::refresh_due(&state).await {
             Ok(refreshed) => {
                 if refreshed > 0 {
-                    tracing::info!(refreshed, "weather snapshots refreshed");
+                    tracing::info!(refreshed, "weather updated");
                 }
             }
             Err(error) => tracing::error!(error = %error, "weather refresh run failed"),
         }
         ticker.tick().await;
-    }
-}
-
-async fn notification_loop(state: AppState) {
-    let mut ticker = interval(state.config.notification_interval);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    tracing::info!(
-        interval_secs = state.config.notification_interval.as_secs(),
-        fcm_configured = state.fcm.is_some(),
-        "notification dispatcher started"
-    );
-    loop {
-        ticker.tick().await;
-        match notifications::dispatch_pending(&state.db, state.fcm.as_deref()).await {
-            Ok(processed) if processed > 0 => {
-                tracing::info!(processed, "notification outbox batch processed");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::error!(error = %error, "notification dispatch failed"),
-        }
     }
 }

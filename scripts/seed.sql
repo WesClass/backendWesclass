@@ -1,115 +1,124 @@
--- Demo data for local development and the end-to-end smoke test.
--- Safe to run multiple times. Start the API once so migrations are applied:
---   psql "$DATABASE_URL" -f scripts/seed.sql
+-- =====================================================================
+-- SeoRoute - Development / demo seed data
+-- Run AFTER the migrations. Safe to re-run: it wipes the tables first.
+--
+-- NOTE: firebase_uid values below are placeholders ("dev-..."). For a real
+-- login, create the account in Firebase Auth first, then replace the
+-- placeholder with the real Firebase UID.
+-- Event times are relative to NOW() so the demo data is always "upcoming".
+-- =====================================================================
 
-INSERT INTO users (id, email, display_name, role) VALUES
-    ('11111111-1111-4111-8111-111111111111', 'organizer@wesclass.dev', 'WesClass Events', 'organizer'),
-    ('22222222-2222-4222-8222-222222222222', 'user@wesclass.dev', 'Demo Visitor', 'user'),
-    ('33333333-3333-4333-8333-333333333333', 'handler@wesclass.dev', 'Demo Gate Handler', 'handler'),
-    ('44444444-4444-4444-8444-444444444444', 'admin@wesclass.dev', 'Demo Admin', 'admin')
-ON CONFLICT (email) DO UPDATE SET
-    display_name = EXCLUDED.display_name,
-    role = EXCLUDED.role;
+BEGIN;
 
-INSERT INTO organizer_profiles (user_id, organization_name, contact_email, description, verified)
-VALUES (
-    (SELECT id FROM users WHERE email = 'organizer@wesclass.dev'),
-    'WesClass Events',
-    'organizer@wesclass.dev',
-    'Demo organizer account for the WesClass mobile project.',
-    TRUE
-)
-ON CONFLICT (user_id) DO NOTHING;
+TRUNCATE notifications, device_tokens, ticket_scans, payments, tickets,
+         event_interests, events, users, organizers
+RESTART IDENTITY CASCADE;
 
+-- ---------------------------------------------------------------------
+-- Organizers
+-- ---------------------------------------------------------------------
+INSERT INTO organizers (id, name, certification_number, support_email, support_phone, is_system) VALUES
+  ('00000000-0000-0000-0000-000000000001', 'Seoul Metropolitan Government', NULL,
+   'opendata@seoul.go.kr', '120', TRUE),                       -- owns Seoul API events
+  ('00000000-0000-0000-0000-000000000002', 'Hangang Live Productions', '123-45-67890',
+   'support@hanganglive.example', '02-1234-5678', FALSE);
+
+-- ---------------------------------------------------------------------
+-- Users (one per role + 2 attendees)
+-- ---------------------------------------------------------------------
+INSERT INTO users (id, firebase_uid, email, name, role, organizer_id) VALUES
+  ('10000000-0000-0000-0000-000000000001', 'dev-admin-uid',     'admin@seoroute.example',     'App Admin',        'admin',     NULL),
+  ('10000000-0000-0000-0000-000000000002', 'dev-organizer-uid', 'organizer@hanganglive.example','Hangang Live EO', 'organizer', '00000000-0000-0000-0000-000000000002'),
+  ('10000000-0000-0000-0000-000000000003', 'dev-ticketing-uid', 'gate1@hanganglive.example',  'Gate Staff 1',     'ticketing', '00000000-0000-0000-0000-000000000002'),
+  ('10000000-0000-0000-0000-000000000004', 'dev-attendee1-uid', 'attendee1@example.com',      'Kim Minji',        'attendee',  NULL),
+  ('10000000-0000-0000-0000-000000000005', 'dev-attendee2-uid', 'attendee2@example.com',      'Budi Santoso',     'attendee',  NULL);
+
+-- ---------------------------------------------------------------------
+-- Events
+-- ---------------------------------------------------------------------
 INSERT INTO events (
-    id, external_source, external_id, organizer_id, title, description, category,
-    venue_name, address, district, latitude, longitude, starts_at, ends_at,
-    is_free, price_krw, capacity, image_url, status
+  id, organizer_id, created_by, source, external_id,
+  title, description, category, start_time, end_time,
+  venue_name, district, latitude, longitude, is_outdoor,
+  access_type, price, capacity, remaining_capacity,
+  poster_url, status, rain_risk, rain_probability
 ) VALUES
-    (
-        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
-        'seed', 'seed-seoul-jazz-night',
-        (SELECT id FROM users WHERE email = 'organizer@wesclass.dev'),
-        'Seoul Jazz Night',
-        'An open-air evening of Seoul jazz musicians at Seoul Plaza. Bring a mat and enjoy the city lights.',
-        'Music',
-        'Seoul Plaza', 'Seoul Plaza, Jung-gu, Seoul', 'Jung-gu',
-        37.5663, 126.9779,
-        date_trunc('hour', now()) + interval '2 hours',
-        date_trunc('hour', now()) + interval '4 hours 30 minutes',
-        TRUE, 0, 200,
-        'https://images.unsplash.com/photo-1516280440614-37939bbacd81?w=1200',
-        'published'
-    ),
-    (
-        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
-        'seed', 'seed-han-river-light-festival',
-        (SELECT id FROM users WHERE email = 'organizer@wesclass.dev'),
-        'Han River Light Festival',
-        'Light installations and food trucks along the Han River. A family-friendly evening walk.',
-        'Festival',
-        'Yeouido Hangang Park', '330 Yeouidong-ro, Yeongdeungpo-gu, Seoul', 'Yeongdeungpo-gu',
-        37.5285, 126.9340,
-        (date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') + interval '4 days 18 hours 30 minutes') AT TIME ZONE 'Asia/Seoul',
-        (date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') + interval '4 days 22 hours') AT TIME ZONE 'Asia/Seoul',
-        TRUE, 0, 500,
-        'https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=1200',
-        'published'
-    ),
-    (
-        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
-        'seed', 'seed-kpop-dance-workshop',
-        (SELECT id FROM users WHERE email = 'organizer@wesclass.dev'),
-        'K-Pop Dance Workshop',
-        'Learn a short K-pop choreography with professional instructors. No experience required.',
-        'Workshop',
-        'COEX Convention Center', '513 Yeongdong-daero, Gangnam-gu, Seoul', 'Gangnam-gu',
-        37.5115, 127.0595,
-        (date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') + interval '6 days 14 hours') AT TIME ZONE 'Asia/Seoul',
-        (date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') + interval '6 days 17 hours') AT TIME ZONE 'Asia/Seoul',
-        FALSE, 15000, 80,
-        'https://images.unsplash.com/photo-1547153760-18fc86324498?w=1200',
-        'published'
-    )
-ON CONFLICT (external_source, external_id) DO UPDATE SET
-    organizer_id = EXCLUDED.organizer_id,
-    title = EXCLUDED.title,
-    description = EXCLUDED.description,
-    category = EXCLUDED.category,
-    venue_name = EXCLUDED.venue_name,
-    address = EXCLUDED.address,
-    district = EXCLUDED.district,
-    latitude = EXCLUDED.latitude,
-    longitude = EXCLUDED.longitude,
-    starts_at = EXCLUDED.starts_at,
-    ends_at = EXCLUDED.ends_at,
-    is_free = EXCLUDED.is_free,
-    price_krw = EXCLUDED.price_krw,
-    capacity = EXCLUDED.capacity,
-    image_url = EXCLUDED.image_url,
-    status = EXCLUDED.status,
-    updated_at = now();
+  -- 1. free_open, outdoor, manual
+  ('20000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000002',
+   'manual', NULL,
+   'Hangang Moonlight Market', 'Night market with food trucks and live acoustic music by the river.', 'Festival',
+   date_trunc('day', NOW()) + INTERVAL '2 days 18 hours', date_trunc('day', NOW()) + INTERVAL '2 days 22 hours',
+   'Yeouido Hangang Park', 'Yeongdeungpo-gu', 37.5284, 126.9327, TRUE,
+   'free_open', 0, NULL, NULL,
+   NULL, 'published', TRUE, 70),
 
-INSERT INTO weather_snapshots (
-    event_id, forecast_for, temperature_c, apparent_temperature_c,
-    precipitation_probability, precipitation_mm, weather_code, wind_speed_kmh,
-    risk, summary, hourly
-)
-VALUES (
-    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
-    date_trunc('hour', now()) + interval '2 hours',
-    14.0, 13.0, 20, 0.0, 1, 7.0, 'low',
-    'Clear skies expected around the event (20% precipitation chance). Around 14°C.',
-    '[]'::jsonb
-)
-ON CONFLICT (event_id) DO UPDATE SET
-    forecast_for = EXCLUDED.forecast_for,
-    fetched_at = now();
+  -- 2. free_booking, outdoor, manual (has quota)
+  ('20000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000002',
+   'manual', NULL,
+   'Banpo Bridge Rainbow Fountain Night Run', 'Free 5K fun run. Booking required, limited slots.', 'Sports',
+   date_trunc('day', NOW()) + INTERVAL '5 days 19 hours', date_trunc('day', NOW()) + INTERVAL '5 days 21 hours',
+   'Banpo Hangang Park', 'Seocho-gu', 37.5110, 126.9960, TRUE,
+   'free_booking', 0, 100, 99,
+   NULL, 'published', FALSE, 10),
 
-INSERT INTO gate_assignments (event_id, handler_id, gate_id)
-VALUES (
-    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
-    (SELECT id FROM users WHERE email = 'handler@wesclass.dev'),
-    'gate-A'
-)
-ON CONFLICT (event_id, handler_id, gate_id) DO NOTHING;
+  -- 3. paid, indoor, manual
+  ('20000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000002',
+   'manual', NULL,
+   'Indie Band Night at Hongdae', 'Three indie bands, one night.', 'Concert',
+   date_trunc('day', NOW()) + INTERVAL '7 days 19 hours', date_trunc('day', NOW()) + INTERVAL '7 days 22 hours',
+   'Hongdae Rolling Hall', 'Mapo-gu', 37.5509, 126.9227, FALSE,
+   'paid', 25000, 50, 49,
+   NULL, 'published', FALSE, NULL),
+
+  -- 4. imported from Seoul Open Data Plaza (multi-day exhibition)
+  ('20000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000001', NULL,
+   'seoul_api', 'demo-seoul-0001',
+   'Seoul Museum of Art Special Exhibition', 'Imported sample record from culturalEventInfo.', 'Exhibition',
+   date_trunc('day', NOW()) - INTERVAL '3 days', date_trunc('day', NOW()) + INTERVAL '30 days',
+   'Seoul Museum of Art', 'Jung-gu', 37.5640, 126.9738, FALSE,
+   'free_open', 0, NULL, NULL,
+   NULL, 'published', FALSE, NULL),
+
+  -- 5. cancelled event (to test the cancellation notification UI)
+  ('20000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000002',
+   'manual', NULL,
+   'Ttukseom Picnic Concert', 'Cancelled due to heavy rain forecast.', 'Concert',
+   date_trunc('day', NOW()) + INTERVAL '3 days 17 hours', date_trunc('day', NOW()) + INTERVAL '3 days 20 hours',
+   'Ttukseom Hangang Park', 'Gwangjin-gu', 37.5299, 127.0670, TRUE,
+   'free_booking', 0, 200, 200,
+   NULL, 'cancelled', TRUE, 85);
+
+-- ---------------------------------------------------------------------
+-- Interests (free_open)
+-- ---------------------------------------------------------------------
+INSERT INTO event_interests (user_id, event_id) VALUES
+  ('10000000-0000-0000-0000-000000000004', '20000000-0000-0000-0000-000000000001'),
+  ('10000000-0000-0000-0000-000000000005', '20000000-0000-0000-0000-000000000001'),
+  ('10000000-0000-0000-0000-000000000004', '20000000-0000-0000-0000-000000000004');
+
+-- ---------------------------------------------------------------------
+-- Tickets (remaining_capacity above already reflects these)
+-- ---------------------------------------------------------------------
+INSERT INTO tickets (id, event_id, user_id, ticket_secret, status, cancelled_at) VALUES
+  ('30000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000004',
+   'a3f1c2d4e5b60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90', 'registered', NULL),
+  ('30000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000003', '10000000-0000-0000-0000-000000000005',
+   'b4e2d3c5f6a70819304b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1', 'registered', NULL),
+  ('30000000-0000-0000-0000-000000000003', '20000000-0000-0000-0000-000000000005', '10000000-0000-0000-0000-000000000004',
+   'c5f3e4d6a7b8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192', 'cancelled', NOW());
+
+INSERT INTO payments (ticket_id, user_id, amount, method, status, paid_at) VALUES
+  ('30000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000005', 25000, 'simulated_card', 'success', NOW());
+
+-- ---------------------------------------------------------------------
+-- Notifications
+-- ---------------------------------------------------------------------
+INSERT INTO notifications (user_id, event_id, type, title, body) VALUES
+  ('10000000-0000-0000-0000-000000000004', '20000000-0000-0000-0000-000000000005', 'event_cancelled',
+   'Event cancelled', 'Ttukseom Picnic Concert has been cancelled by the organizer.'),
+  ('10000000-0000-0000-0000-000000000004', '20000000-0000-0000-0000-000000000001', 'weather_alert',
+   'Rain warning', 'High rain risk (70%) at Yeouido Hangang Park. Bring an umbrella!'),
+  ('10000000-0000-0000-0000-000000000004', '20000000-0000-0000-0000-000000000002', 'booking_confirmed',
+   'Booking confirmed', 'Your ticket for Banpo Bridge Rainbow Fountain Night Run is ready.');
+
+COMMIT;

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use chrono::{FixedOffset, Utc};
-use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
 
-use crate::models::{Event, Notification, PushToken, RiskLevel};
-use crate::services::fcm::{FcmClient, FcmOutcome};
+use crate::models::{Event, Notification, NotificationType};
+use crate::services::fcm::FcmOutcome;
+use crate::state::AppState;
 
 const KST_OFFSET_SECS: i32 = 9 * 3_600;
 
@@ -19,210 +20,189 @@ pub fn format_event_time(time: chrono::DateTime<Utc>) -> String {
         .to_string()
 }
 
-pub async fn enqueue_booking_confirmed(
+pub async fn insert_one(
     conn: &mut PgConnection,
-    user_id: uuid::Uuid,
-    booking_id: uuid::Uuid,
-    event: &Event,
+    user_id: Uuid,
+    event_id: Option<Uuid>,
+    kind: NotificationType,
+    title: &str,
+    body: &str,
 ) -> Result<(), sqlx::Error> {
-    let title = "Booking confirmed";
-    let body = format!(
-        "Your spot for \"{}\" on {} is confirmed. Present your QR ticket at the gate.",
-        event.title,
-        format_event_time(event.starts_at)
-    );
-    let data = json!({
-        "kind": "booking_confirmed",
-        "event_id": event.id,
-        "booking_id": booking_id,
-    });
-
     sqlx::query(
         r#"
-        INSERT INTO notifications (user_id, event_id, kind, title, body, data)
-        VALUES ($1, $2, 'booking_confirmed', $3, $4, $5)
+        INSERT INTO notifications (user_id, event_id, type, title, body)
+        VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(user_id)
-    .bind(event.id)
+    .bind(event_id)
+    .bind(kind)
     .bind(title)
     .bind(body)
-    .bind(data)
     .execute(conn)
     .await?;
     Ok(())
 }
 
-pub async fn enqueue_booking_cancelled(
-    conn: &mut PgConnection,
-    user_id: uuid::Uuid,
-    event: &Event,
-) -> Result<(), sqlx::Error> {
-    let title = "Booking cancelled";
-    let body = format!(
-        "Your booking for \"{}\" on {} has been cancelled.",
-        event.title,
-        format_event_time(event.starts_at)
-    );
-    let data = json!({ "kind": "booking_cancelled", "event_id": event.id });
-
-    sqlx::query(
-        r#"
-        INSERT INTO notifications (user_id, event_id, kind, title, body, data)
-        VALUES ($1, $2, 'booking_cancelled', $3, $4, $5)
-        "#,
-    )
-    .bind(user_id)
-    .bind(event.id)
-    .bind(title)
-    .bind(body)
-    .bind(data)
-    .execute(conn)
-    .await?;
-    Ok(())
+#[derive(Debug, Clone)]
+pub struct NotificationBatch {
+    pub user_ids: Vec<Uuid>,
+    pub title: String,
+    pub body: String,
 }
 
-/// Creates one notification per attendee holding an active booking.
-/// The bookings are cancelled in the same CTE so the two operations cannot drift.
-pub async fn enqueue_event_cancelled(
+pub async fn create_booking_confirmed(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    event: &Event,
+) -> Result<NotificationBatch, sqlx::Error> {
+    let title = "Booking confirmed".to_string();
+    let body = format!(
+        "Your ticket for \"{}\" on {} is ready. Open the app to show the dynamic QR code.",
+        event.title,
+        format_event_time(event.start_time)
+    );
+    insert_one(
+        conn,
+        user_id,
+        Some(event.id),
+        NotificationType::BookingConfirmed,
+        &title,
+        &body,
+    )
+    .await?;
+    Ok(NotificationBatch {
+        user_ids: vec![user_id],
+        title,
+        body,
+    })
+}
+
+pub async fn create_event_cancelled(
     conn: &mut PgConnection,
     event: &Event,
     reason: &str,
-) -> Result<u64, sqlx::Error> {
+) -> Result<NotificationBatch, sqlx::Error> {
     let title = format!("Event cancelled: {}", event.title);
     let body = format!(
-        "\"{}\" on {} has been cancelled. Reason: {}. Your booking has been cancelled; any simulated payment is marked as refunded.",
+        "\"{}\" on {} has been cancelled. Reason: {}. Tickets have been cancelled and simulated payments refunded.",
         event.title,
-        format_event_time(event.starts_at),
+        format_event_time(event.start_time),
         reason
     );
-    let data = json!({
-        "kind": "event_cancelled",
-        "event_id": event.id,
-        "reason": reason,
-    });
-
-    let result = sqlx::query(
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
         r#"
-        WITH cancelled AS (
-            UPDATE bookings
-            SET status = 'cancelled',
-                cancelled_at = now(),
-                payment_status = CASE
-                    WHEN payment_status = 'simulated_paid' THEN 'simulated_refunded'
-                    ELSE payment_status
-                END,
-                updated_at = now()
-            WHERE event_id = $1 AND status <> 'cancelled'
-            RETURNING user_id
-        )
-        INSERT INTO notifications (user_id, event_id, kind, title, body, data)
-        SELECT user_id, $1, 'event_cancelled', $2, $3, $4 FROM cancelled
+        INSERT INTO notifications (user_id, event_id, type, title, body)
+        SELECT DISTINCT u.user_id, $1, 'event_cancelled', $2, $3
+        FROM (
+            SELECT user_id FROM tickets WHERE event_id = $1
+            UNION
+            SELECT user_id FROM event_interests WHERE event_id = $1
+        ) u
+        RETURNING user_id
         "#,
     )
     .bind(event.id)
-    .bind(title)
-    .bind(body)
-    .bind(data)
-    .execute(&mut *conn)
+    .bind(&title)
+    .bind(&body)
+    .fetch_all(&mut *conn)
     .await?;
-
-    sqlx::query(
-        r#"
-        UPDATE tickets
-        SET status = 'cancelled', updated_at = now()
-        WHERE event_id = $1 AND status <> 'cancelled'
-        "#,
-    )
-    .bind(event.id)
-    .execute(&mut *conn)
-    .await?;
-
-    Ok(result.rows_affected())
+    Ok(NotificationBatch {
+        user_ids: rows.into_iter().map(|(user_id,)| user_id).collect(),
+        title,
+        body,
+    })
 }
 
-pub async fn enqueue_event_updated(
+pub async fn create_event_updated(
     conn: &mut PgConnection,
     event: &Event,
-) -> Result<u64, sqlx::Error> {
+) -> Result<NotificationBatch, sqlx::Error> {
     let title = format!("Event updated: {}", event.title);
     let body = format!(
-        "\"{}\" has new details. Check the app for the updated time and venue.",
+        "\"{}\" has new details. Check the app for the updated schedule and venue.",
         event.title
     );
-    let data = json!({ "kind": "event_updated", "event_id": event.id });
-
-    let result = sqlx::query(
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
         r#"
-        INSERT INTO notifications (user_id, event_id, kind, title, body, data)
-        SELECT DISTINCT b.user_id, $1, 'event_updated', $2, $3, $4
-        FROM bookings b
-        WHERE b.event_id = $1 AND b.status IN ('confirmed', 'checked_in')
+        INSERT INTO notifications (user_id, event_id, type, title, body)
+        SELECT DISTINCT u.user_id, $1, 'event_updated', $2, $3
+        FROM (
+            SELECT user_id FROM tickets WHERE event_id = $1
+            UNION
+            SELECT user_id FROM event_interests WHERE event_id = $1
+        ) u
+        RETURNING user_id
         "#,
     )
     .bind(event.id)
-    .bind(title)
-    .bind(body)
-    .bind(data)
-    .execute(conn)
+    .bind(&title)
+    .bind(&body)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(result.rows_affected())
+    Ok(NotificationBatch {
+        user_ids: rows.into_iter().map(|(user_id,)| user_id).collect(),
+        title,
+        body,
+    })
 }
 
-pub async fn enqueue_weather_alert(
+pub async fn create_weather_alerts(
     conn: &mut PgConnection,
     event: &Event,
-    risk: RiskLevel,
+    rain_probability: i16,
+    precipitation_mm: f64,
     summary: &str,
-) -> Result<u64, sqlx::Error> {
+) -> Result<NotificationBatch, sqlx::Error> {
     let title = format!("Weather alert: {}", event.title);
     let body = format!(
-        "{} — plan ahead for \"{}\" on {}.",
+        "{} ({}% rain, {:.1} mm expected) at {}. {}",
         summary,
-        event.title,
-        format_event_time(event.starts_at)
+        rain_probability,
+        precipitation_mm,
+        event.venue_name,
+        format_event_time(event.start_time)
     );
-    let data = json!({
-        "kind": "weather_alert",
-        "event_id": event.id,
-        "risk": risk,
-    });
-
-    let result = sqlx::query(
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
         r#"
-        INSERT INTO notifications (user_id, event_id, kind, title, body, data)
-        SELECT DISTINCT b.user_id, $1, 'weather_alert', $2, $3, $4
-        FROM bookings b
-        WHERE b.event_id = $1
-          AND b.status IN ('confirmed', 'checked_in')
-          AND NOT EXISTS (
-              SELECT 1 FROM notifications n
-              WHERE n.user_id = b.user_id
-                AND n.event_id = $1
-                AND n.kind = 'weather_alert'
-                AND n.created_at > now() - interval '12 hours'
-          )
+        INSERT INTO notifications (user_id, event_id, type, title, body)
+        SELECT DISTINCT u.user_id, $1, 'weather_alert', $2, $3
+        FROM (
+            SELECT user_id FROM tickets WHERE event_id = $1 AND status IN ('registered', 'attended')
+            UNION
+            SELECT user_id FROM event_interests WHERE event_id = $1
+        ) u
+        WHERE NOT EXISTS (
+            SELECT 1 FROM notifications n
+            WHERE n.event_id = $1
+              AND n.type = 'weather_alert'
+              AND n.created_at > now() - interval '12 hours'
+        )
+        RETURNING user_id
         "#,
     )
     .bind(event.id)
-    .bind(title)
-    .bind(body)
-    .bind(data)
-    .execute(conn)
+    .bind(&title)
+    .bind(&body)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(result.rows_affected())
+    Ok(NotificationBatch {
+        user_ids: rows.into_iter().map(|(user_id,)| user_id).collect(),
+        title,
+        body,
+    })
 }
 
 pub async fn list_for_user(
     pool: &PgPool,
-    user_id: uuid::Uuid,
+    user_id: Uuid,
     unread_only: bool,
     limit: i64,
 ) -> Result<Vec<Notification>, sqlx::Error> {
     sqlx::query_as::<_, Notification>(
         r#"
         SELECT * FROM notifications
-        WHERE user_id = $1 AND ($2 = FALSE OR read_at IS NULL)
+        WHERE user_id = $1 AND ($2 = FALSE OR is_read = FALSE)
         ORDER BY created_at DESC
         LIMIT $3
         "#,
@@ -234,8 +214,8 @@ pub async fn list_for_user(
     .await
 }
 
-pub async fn unread_count(pool: &PgPool, user_id: uuid::Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND read_at IS NULL")
+pub async fn unread_count(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND is_read = FALSE")
         .bind(user_id)
         .fetch_one(pool)
         .await
@@ -243,11 +223,11 @@ pub async fn unread_count(pool: &PgPool, user_id: uuid::Uuid) -> Result<i64, sql
 
 pub async fn mark_read(
     pool: &PgPool,
-    user_id: uuid::Uuid,
-    notification_id: uuid::Uuid,
+    user_id: Uuid,
+    notification_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     let result =
-        sqlx::query("UPDATE notifications SET read_at = now() WHERE id = $1 AND user_id = $2")
+        sqlx::query("UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2")
             .bind(notification_id)
             .bind(user_id)
             .execute(pool)
@@ -255,143 +235,75 @@ pub async fn mark_read(
     Ok(result.rows_affected() > 0)
 }
 
-/// Claims up to 50 pending notifications and pushes them through FCM.
-/// Without FCM configuration, rows are marked `skipped` but stay visible in the in-app inbox.
-pub async fn dispatch_pending(pool: &PgPool, fcm: Option<&FcmClient>) -> anyhow::Result<usize> {
-    let mut tx = pool.begin().await?;
-    let notifications = sqlx::query_as::<_, Notification>(
-        r#"
-        SELECT * FROM notifications
-        WHERE push_status = 'pending'
-        ORDER BY created_at ASC
-        LIMIT 50
-        FOR UPDATE SKIP LOCKED
-        "#,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if notifications.is_empty() {
-        tx.commit().await?;
-        return Ok(0);
+/// Best-effort FCM push after the notification rows are committed.
+/// The database is the source of truth; push failures never roll back inbox rows.
+pub fn spawn_push(
+    state: AppState,
+    batch: NotificationBatch,
+    kind: &'static str,
+    event_id: Option<Uuid>,
+) {
+    if batch.user_ids.is_empty() || state.fcm.is_none() {
+        return;
     }
-
-    let mut processed = 0_usize;
-    for notification in &notifications {
-        if fcm.is_none() {
-            sqlx::query(
-                r#"
-                UPDATE notifications
-                SET push_status = 'skipped', push_attempts = push_attempts + 1,
-                    push_error = 'FCM is not configured'
-                WHERE id = $1
-                "#,
-            )
-            .bind(notification.id)
-            .execute(&mut *tx)
-            .await?;
-            processed += 1;
-            continue;
-        }
-
-        let tokens = sqlx::query_as::<_, PushToken>(
-            r#"
-            SELECT id, user_id, token, platform, is_active
-            FROM push_tokens
-            WHERE user_id = $1 AND is_active = TRUE
-            "#,
+    tokio::spawn(async move {
+        if let Err(error) = push_users(
+            &state,
+            &batch.user_ids,
+            kind,
+            event_id,
+            &batch.title,
+            &batch.body,
         )
-        .bind(notification.user_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if tokens.is_empty() {
-            sqlx::query(
-                r#"
-                UPDATE notifications
-                SET push_status = 'skipped', push_attempts = push_attempts + 1,
-                    push_error = 'No active device tokens'
-                WHERE id = $1
-                "#,
-            )
-            .bind(notification.id)
-            .execute(&mut *tx)
-            .await?;
-            processed += 1;
-            continue;
-        }
-
-        let mut data = HashMap::new();
-        if let Some(object) = notification.data.as_object() {
-            for (key, value) in object {
-                let value = match value {
-                    Value::String(string) => string.clone(),
-                    other => other.to_string(),
-                };
-                data.insert(key.clone(), value);
-            }
-        }
-        data.insert("notification_id".to_string(), notification.id.to_string());
-        if let Ok(kind) = serde_json::to_value(notification.kind)
-            && let Some(kind) = kind.as_str()
+        .await
         {
-            data.insert("kind".to_string(), kind.to_string());
+            tracing::error!(error = %error, "FCM push failed");
         }
+    });
+}
 
-        let mut any_sent = false;
-        let mut last_error: Option<String> = None;
-        for token in &tokens {
-            match fcm
-                .expect("checked above")
-                .send(&token.token, &notification.title, &notification.body, &data)
-                .await
-            {
-                FcmOutcome::Sent => any_sent = true,
-                FcmOutcome::Unregistered => {
-                    sqlx::query("UPDATE push_tokens SET is_active = FALSE WHERE id = $1")
-                        .bind(token.id)
-                        .execute(&mut *tx)
-                        .await?;
-                    last_error = Some("Device token is no longer registered".to_string());
-                }
-                FcmOutcome::Failed(error) => {
-                    last_error = Some(error);
-                }
-            }
-        }
+async fn push_users(
+    state: &AppState,
+    user_ids: &[Uuid],
+    kind: &str,
+    event_id: Option<Uuid>,
+    title: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    let Some(fcm) = state.fcm.as_ref() else {
+        return Ok(());
+    };
 
-        let (status, error) = if any_sent {
-            ("sent", None)
-        } else {
-            (
-                "failed",
-                Some(
-                    last_error
-                        .unwrap_or_else(|| "Push delivery failed".to_string())
-                        .chars()
-                        .take(1_000)
-                        .collect::<String>(),
-                ),
-            )
-        };
-
-        sqlx::query(
-            r#"
-            UPDATE notifications
-            SET push_status = $2, push_attempts = push_attempts + 1, push_error = $3
-            WHERE id = $1
-            "#,
-        )
-        .bind(notification.id)
-        .bind(status)
-        .bind(error)
-        .execute(&mut *tx)
-        .await?;
-        processed += 1;
+    let tokens: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, fcm_token FROM device_tokens WHERE user_id = ANY($1)")
+            .bind(user_ids)
+            .fetch_all(&state.db)
+            .await?;
+    if tokens.is_empty() {
+        return Ok(());
     }
 
-    tx.commit().await?;
-    Ok(processed)
+    let mut data = HashMap::new();
+    data.insert("kind".to_string(), kind.to_string());
+    if let Some(event_id) = event_id {
+        data.insert("event_id".to_string(), event_id.to_string());
+    }
+
+    for (token_id, token) in tokens {
+        match fcm.send(&token, title, body, &data).await {
+            FcmOutcome::Sent => {}
+            FcmOutcome::Unregistered => {
+                sqlx::query("DELETE FROM device_tokens WHERE id = $1")
+                    .bind(token_id)
+                    .execute(&state.db)
+                    .await?;
+            }
+            FcmOutcome::Failed(error) => {
+                tracing::warn!(token_id = %token_id, error = %error, "FCM delivery failed");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

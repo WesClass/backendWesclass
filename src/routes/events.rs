@@ -1,17 +1,19 @@
 use axum::Json;
 use axum::extract::State;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder};
+use uuid::Uuid;
 
+use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiPath, ApiQuery};
-use crate::models::{Event, EventResponse, EventStatus, Page};
+use crate::models::{AccessType, Event, EventStatus, Page};
 use crate::routes::helpers::{
-    escape_like, fetch_event_with_stats, fetch_organizer, fetch_weather, offset, pagination,
-    parse_filter_datetime,
+    EVENT_SELECT, escape_like, fetch_event, offset, pagination, parse_filter_datetime,
 };
 use crate::state::AppState;
 
@@ -20,6 +22,10 @@ pub fn router() -> axum::Router<AppState> {
         .route("/events", get(list_events))
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/weather", get(get_event_weather))
+        .route(
+            "/events/{id}/interest",
+            post(add_interest).delete(remove_interest),
+        )
         .route("/meta/filters", get(get_filters))
 }
 
@@ -28,7 +34,8 @@ pub struct EventListQuery {
     pub q: Option<String>,
     pub district: Option<String>,
     pub category: Option<String>,
-    pub is_free: Option<bool>,
+    pub access_type: Option<AccessType>,
+    pub is_outdoor: Option<bool>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub sort: Option<String>,
@@ -39,7 +46,7 @@ pub struct EventListQuery {
 async fn list_events(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<EventListQuery>,
-) -> ApiResult<Json<Page<EventResponse>>> {
+) -> ApiResult<Json<Page<Event>>> {
     let (page, per_page) = pagination(query.page, query.per_page);
     let from = query
         .from
@@ -68,42 +75,24 @@ async fn list_events(
     push_filters(&mut count_qb, &query, from, to);
     let total: i64 = count_qb.build_query_scalar().fetch_one(&state.db).await?;
 
-    let sql = r#"
-        SELECT e.*,
-               COALESCE(b.booked_count, 0)::bigint AS booked_count,
-               w.risk AS weather_risk
-        FROM events e
-        LEFT JOIN (
-            SELECT event_id, COUNT(*) AS booked_count
-            FROM bookings
-            WHERE status <> 'cancelled'
-            GROUP BY event_id
-        ) b ON b.event_id = e.id
-        LEFT JOIN weather_snapshots w ON w.event_id = e.id
-        "#;
-    let mut qb = QueryBuilder::<Postgres>::new(sql);
+    let mut qb = QueryBuilder::<Postgres>::new(EVENT_SELECT);
     push_filters(&mut qb, &query, from, to);
     match sort {
         "popular" => {
-            qb.push(" ORDER BY COALESCE(b.booked_count, 0) DESC, e.starts_at ASC, e.id ASC");
+            qb.push(" ORDER BY interested_count DESC, e.start_time ASC, e.id ASC");
         }
         "newest" => {
             qb.push(" ORDER BY e.created_at DESC, e.id DESC");
         }
         _ => {
-            qb.push(" ORDER BY e.starts_at ASC, e.id ASC");
+            qb.push(" ORDER BY e.start_time ASC, e.id ASC");
         }
     }
     qb.push(" LIMIT ").push_bind(per_page);
     qb.push(" OFFSET ").push_bind(offset(page, per_page));
 
     let events = qb.build_query_as::<Event>().fetch_all(&state.db).await?;
-    let data = events
-        .into_iter()
-        .map(|event| EventResponse::from_event(event, None, None))
-        .collect();
-
-    Ok(Json(Page::new(data, page, per_page, total)))
+    Ok(Json(Page::new(events, page, per_page, total)))
 }
 
 fn push_filters(
@@ -112,10 +101,8 @@ fn push_filters(
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
 ) {
-    let now = Utc::now();
-    qb.push(" WHERE e.status = 'published'");
-    qb.push(" AND COALESCE(e.ends_at, e.starts_at + interval '4 hours') >= ")
-        .push_bind(now);
+    qb.push(" WHERE e.status IN ('published', 'postponed')");
+    qb.push(" AND e.end_time >= ").push_bind(Utc::now());
 
     if let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         let pattern = format!("%{}%", escape_like(q));
@@ -123,7 +110,7 @@ fn push_filters(
         qb.push_bind(pattern.clone());
         qb.push(" ESCAPE '\\' OR e.venue_name ILIKE ");
         qb.push_bind(pattern.clone());
-        qb.push(" ESCAPE '\\' OR e.address ILIKE ");
+        qb.push(" ESCAPE '\\' OR e.district ILIKE ");
         qb.push_bind(pattern.clone());
         qb.push(" ESCAPE '\\' OR e.description ILIKE ");
         qb.push_bind(pattern);
@@ -147,56 +134,45 @@ fn push_filters(
         qb.push(" AND e.category = ")
             .push_bind(category.to_string());
     }
-    if let Some(is_free) = query.is_free {
-        qb.push(" AND e.is_free = ").push_bind(is_free);
+    if let Some(access_type) = query.access_type {
+        qb.push(" AND e.access_type = ").push_bind(access_type);
+    }
+    if let Some(is_outdoor) = query.is_outdoor {
+        qb.push(" AND e.is_outdoor = ").push_bind(is_outdoor);
     }
     if let Some(from) = from {
-        qb.push(" AND COALESCE(e.ends_at, e.starts_at) >= ")
-            .push_bind(from);
+        qb.push(" AND e.end_time >= ").push_bind(from);
     }
     if let Some(to) = to {
-        qb.push(" AND e.starts_at <= ").push_bind(to);
+        qb.push(" AND e.start_time <= ").push_bind(to);
     }
 }
 
 async fn get_event(
     State(state): State<AppState>,
-    ApiPath(event_id): ApiPath<uuid::Uuid>,
-) -> ApiResult<Json<EventResponse>> {
-    let event = fetch_event_with_stats(&state.db, event_id)
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> ApiResult<Json<Event>> {
+    let event = fetch_event(&state.db, event_id)
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
-    if event.status == EventStatus::Draft {
-        return Err(AppError::not_found("Event not found"));
-    }
-
-    let organizer = match event.organizer_id {
-        Some(user_id) => fetch_organizer(&state.db, user_id).await?,
-        None => None,
-    };
-    let weather = fetch_weather(&state.db, event.id).await?;
-
-    Ok(Json(EventResponse::from_event(event, organizer, weather)))
+    Ok(Json(event))
 }
 
 async fn get_event_weather(
     State(state): State<AppState>,
-    ApiPath(event_id): ApiPath<uuid::Uuid>,
+    ApiPath(event_id): ApiPath<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let event =
-        sqlx::query_as::<_, Event>("SELECT * FROM events WHERE id = $1 AND status <> 'draft'")
-            .bind(event_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(|| AppError::not_found("Event not found"))?;
-
-    let weather = fetch_weather(&state.db, event.id).await?.ok_or_else(|| {
-        AppError::not_found("No weather forecast is available for this event yet")
-    })?;
+    let event = fetch_event(&state.db, event_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Event not found"))?;
 
     Ok(Json(json!({
         "event_id": event.id,
-        "weather": weather,
+        "is_outdoor": event.is_outdoor,
+        "rain_risk": event.rain_risk,
+        "rain_probability": event.rain_probability,
+        "precipitation_mm": event.precipitation_mm,
+        "weather_checked_at": event.weather_checked_at,
     })))
 }
 
@@ -204,7 +180,7 @@ async fn get_filters(State(state): State<AppState>) -> ApiResult<Json<serde_json
     let districts: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT DISTINCT district FROM events
-        WHERE status = 'published' AND district IS NOT NULL AND district <> ''
+        WHERE status IN ('published', 'postponed') AND district IS NOT NULL AND district <> ''
         ORDER BY district
         "#,
     )
@@ -213,7 +189,7 @@ async fn get_filters(State(state): State<AppState>) -> ApiResult<Json<serde_json
     let categories: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT DISTINCT category FROM events
-        WHERE status = 'published' AND category <> ''
+        WHERE status IN ('published', 'postponed') AND category <> ''
         ORDER BY category
         "#,
     )
@@ -223,6 +199,61 @@ async fn get_filters(State(state): State<AppState>) -> ApiResult<Json<serde_json
     Ok(Json(json!({
         "districts": districts,
         "categories": categories,
+        "access_types": ["free_open", "free_booking", "paid"],
         "sorts": ["soonest", "popular", "newest"],
     })))
+}
+
+async fn add_interest(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let event = fetch_event(&state.db, event_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Event not found"))?;
+    if event.access_type != AccessType::FreeOpen {
+        return Err(AppError::conflict(
+            "Only free_open events use the interested button; book a ticket for this event",
+        ));
+    }
+    if event.status != EventStatus::Published {
+        return Err(AppError::conflict("This event is not open for interest"));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO event_interests (user_id, event_id)
+        VALUES ($1, $2)
+        ON CONFLICT DO NOTHING
+        "#,
+    )
+    .bind(user.id)
+    .bind(event.id)
+    .execute(&state.db)
+    .await?;
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_interests WHERE event_id = $1")
+        .bind(event.id)
+        .fetch_one(&state.db)
+        .await?;
+
+    Ok(Json(json!({
+        "event_id": event.id,
+        "interested": true,
+        "interested_count": count,
+    })))
+}
+
+async fn remove_interest(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> ApiResult<StatusCode> {
+    sqlx::query("DELETE FROM event_interests WHERE event_id = $1 AND user_id = $2")
+        .bind(event_id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -3,22 +3,24 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::{ApiResult, AppError};
-use crate::models::{Event, OrganizerSummary, User, WeatherSnapshot};
+use crate::models::{Event, Organizer, User, UserRole};
 
 const KST_OFFSET_SECS: i32 = 9 * 3_600;
 
-pub const EVENT_WITH_STATS_SELECT: &str = r#"
-SELECT e.*,
-       COALESCE(b.booked_count, 0)::bigint AS booked_count,
-       w.risk AS weather_risk
-FROM events e
-LEFT JOIN (
-    SELECT event_id, COUNT(*) AS booked_count
-    FROM bookings
-    WHERE status <> 'cancelled'
-    GROUP BY event_id
-) b ON b.event_id = e.id
-LEFT JOIN weather_snapshots w ON w.event_id = e.id
+pub const EVENT_SELECT: &str = r#"
+    SELECT
+        e.id, e.organizer_id, e.created_by, e.source, e.external_id,
+        e.title, e.description, e.category, e.start_time, e.end_time,
+        e.venue_name, e.district, e.latitude, e.longitude, e.is_outdoor,
+        e.access_type, e.price, e.capacity, e.remaining_capacity,
+        e.poster_url, e.homepage_url, e.status,
+        e.rain_risk, e.rain_probability,
+        CAST(e.precipitation_mm AS DOUBLE PRECISION) AS precipitation_mm,
+        e.weather_checked_at, e.created_at, e.updated_at,
+        o.name AS organizer_name,
+        (SELECT COUNT(*) FROM event_interests i WHERE i.event_id = e.id) AS interested_count
+    FROM events e
+    JOIN organizers o ON o.id = e.organizer_id
 "#;
 
 pub fn pagination(page: Option<i64>, per_page: Option<i64>) -> (i64, i64) {
@@ -92,8 +94,8 @@ pub fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
-pub async fn fetch_event_with_stats(pool: &PgPool, event_id: Uuid) -> ApiResult<Option<Event>> {
-    let sql = format!("{EVENT_WITH_STATS_SELECT} WHERE e.id = $1");
+pub async fn fetch_event(pool: &PgPool, event_id: Uuid) -> ApiResult<Option<Event>> {
+    let sql = format!("{EVENT_SELECT} WHERE e.id = $1");
     sqlx::query_as::<_, Event>(&sql)
         .bind(event_id)
         .fetch_optional(pool)
@@ -101,11 +103,11 @@ pub async fn fetch_event_with_stats(pool: &PgPool, event_id: Uuid) -> ApiResult<
         .map_err(Into::into)
 }
 
-pub async fn fetch_event_with_stats_tx(
+pub async fn fetch_event_tx(
     tx: &mut Transaction<'_, Postgres>,
     event_id: Uuid,
 ) -> ApiResult<Option<Event>> {
-    let sql = format!("{EVENT_WITH_STATS_SELECT} WHERE e.id = $1");
+    let sql = format!("{EVENT_SELECT} WHERE e.id = $1");
     sqlx::query_as::<_, Event>(&sql)
         .bind(event_id)
         .fetch_optional(&mut **tx)
@@ -113,37 +115,31 @@ pub async fn fetch_event_with_stats_tx(
         .map_err(Into::into)
 }
 
-pub async fn fetch_organizer(pool: &PgPool, user_id: Uuid) -> ApiResult<Option<OrganizerSummary>> {
-    sqlx::query_as::<_, OrganizerSummary>(
-        r#"
-        SELECT u.id, u.display_name,
-               op.organization_name, op.verified
-        FROM users u
-        LEFT JOIN organizer_profiles op ON op.user_id = u.id
-        WHERE u.id = $1
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(Into::into)
+pub async fn load_event_for_update(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+) -> ApiResult<Event> {
+    let sql = format!("{EVENT_SELECT} WHERE e.id = $1 FOR UPDATE OF e");
+    sqlx::query_as::<_, Event>(&sql)
+        .bind(event_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("Event not found"))
 }
 
-pub async fn fetch_weather(pool: &PgPool, event_id: Uuid) -> ApiResult<Option<WeatherSnapshot>> {
-    sqlx::query_as::<_, WeatherSnapshot>("SELECT * FROM weather_snapshots WHERE event_id = $1")
-        .bind(event_id)
+pub async fn fetch_organizer(pool: &PgPool, organizer_id: Uuid) -> ApiResult<Option<Organizer>> {
+    sqlx::query_as::<_, Organizer>("SELECT * FROM organizers WHERE id = $1")
+        .bind(organizer_id)
         .fetch_optional(pool)
         .await
         .map_err(Into::into)
 }
 
 pub async fn load_owned_event(pool: &PgPool, user: &User, event_id: Uuid) -> ApiResult<Event> {
-    let event = sqlx::query_as::<_, Event>("SELECT * FROM events WHERE id = $1")
-        .bind(event_id)
-        .fetch_optional(pool)
+    let event = fetch_event(pool, event_id)
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
-    ensure_owner(user, &event)?;
+    ensure_event_manager(user, &event)?;
     Ok(event)
 }
 
@@ -152,29 +148,15 @@ pub async fn load_owned_event_for_update(
     user: &User,
     event_id: Uuid,
 ) -> ApiResult<Event> {
-    let event = sqlx::query_as::<_, Event>("SELECT * FROM events WHERE id = $1 FOR UPDATE")
-        .bind(event_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| AppError::not_found("Event not found"))?;
-    ensure_owner(user, &event)?;
+    let event = load_event_for_update(tx, event_id).await?;
+    ensure_event_manager(user, &event)?;
     Ok(event)
 }
 
-pub async fn load_event_for_update(
-    tx: &mut Transaction<'_, Postgres>,
-    event_id: Uuid,
-) -> ApiResult<Event> {
-    sqlx::query_as::<_, Event>("SELECT * FROM events WHERE id = $1 FOR UPDATE")
-        .bind(event_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| AppError::not_found("Event not found"))
-}
-
-fn ensure_owner(user: &User, event: &Event) -> ApiResult<()> {
-    use crate::models::UserRole;
-    if user.role == UserRole::Admin || event.organizer_id == Some(user.id) {
+pub fn ensure_event_manager(user: &User, event: &Event) -> ApiResult<()> {
+    if user.role == UserRole::Admin
+        || (user.role == UserRole::Organizer && user.organizer_id == Some(event.organizer_id))
+    {
         Ok(())
     } else {
         // Do not reveal whether another organizer owns the event.
@@ -182,16 +164,27 @@ fn ensure_owner(user: &User, event: &Event) -> ApiResult<()> {
     }
 }
 
-pub async fn active_booking_count(
+pub fn ensure_scanner_access(user: &User, event: &Event) -> ApiResult<()> {
+    if user.role == UserRole::Admin
+        || (matches!(user.role, UserRole::Organizer | UserRole::Ticketing)
+            && user.organizer_id == Some(event.organizer_id))
+    {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(
+            "You are not allowed to scan tickets for this event",
+        ))
+    }
+}
+
+pub async fn active_ticket_count(
     conn: &mut PgConnection,
     event_id: Uuid,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM bookings WHERE event_id = $1 AND status <> 'cancelled'",
-    )
-    .bind(event_id)
-    .fetch_one(conn)
-    .await
+    sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE event_id = $1 AND status <> 'cancelled'")
+        .bind(event_id)
+        .fetch_one(conn)
+        .await
 }
 
 #[cfg(test)]

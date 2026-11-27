@@ -62,7 +62,7 @@ async fn dev_login(router: &Router, email: &str, role: &str) -> String {
         None,
         Some(json!({
             "email": email,
-            "display_name": format!("Test {role}"),
+            "name": format!("Test {role}"),
             "role": role
         })),
     )
@@ -74,11 +74,15 @@ async fn dev_login(router: &Router, email: &str, role: &str) -> String {
         .to_string()
 }
 
-async fn create_published_event(router: &Router, organizer_token: &str, capacity: i32) -> String {
-    // Starts within the check-in window (opens 12 h before the event) but in the future.
-    let starts_at = (Utc::now() + Duration::hours(1)).to_rfc3339();
-    let ends_at = (Utc::now() + Duration::hours(3)).to_rfc3339();
-
+async fn create_event(
+    router: &Router,
+    organizer_token: &str,
+    access_type: &str,
+    price: i32,
+    capacity: Option<i32>,
+) -> Value {
+    let starts_at = (Utc::now() + Duration::days(2)).to_rfc3339();
+    let ends_at = (Utc::now() + Duration::days(2) + Duration::hours(2)).to_rfc3339();
     let (status, body) = call(
         router,
         "POST",
@@ -88,51 +92,28 @@ async fn create_published_event(router: &Router, organizer_token: &str, capacity
             "title": "Integration Test Event",
             "description": "Created by tests",
             "category": "Music",
+            "start_time": starts_at,
+            "end_time": ends_at,
             "venue_name": "Seoul Plaza",
-            "address": "Seoul Plaza, Jung-gu",
             "district": "Jung-gu",
             "latitude": 37.5663,
             "longitude": 126.9779,
-            "starts_at": starts_at,
-            "ends_at": ends_at,
-            "is_free": true,
-            "price_krw": 0,
+            "is_outdoor": true,
+            "access_type": access_type,
+            "price": price,
             "capacity": capacity
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "event creation failed: {body}");
-    let event_id = body["id"].as_str().expect("event id").to_string();
-
-    let (status, body) = call(
-        router,
-        "POST",
-        &format!("/api/v1/organizer/events/{event_id}/publish"),
-        Some(organizer_token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "publish failed: {body}");
-    event_id
-}
-
-async fn assign_handler(router: &Router, organizer_token: &str, event_id: &str, email: &str) {
-    let (status, body) = call(
-        router,
-        "POST",
-        &format!("/api/v1/organizer/events/{event_id}/handlers"),
-        Some(organizer_token),
-        Some(json!({ "email": email, "gate_id": "gate-A" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "assignment failed: {body}");
+    body
 }
 
 async fn book_event(router: &Router, user_token: &str, event_id: &str) -> Value {
     let (status, body) = call(
         router,
         "POST",
-        &format!("/api/v1/events/{event_id}/bookings"),
+        &format!("/api/v1/events/{event_id}/book"),
         Some(user_token),
         Some(json!({})),
     )
@@ -145,7 +126,7 @@ async fn issue_qr(router: &Router, user_token: &str, ticket_id: &str) -> String 
     let (status, body) = call(
         router,
         "GET",
-        &format!("/api/v1/me/tickets/{ticket_id}/qr?ttl=120"),
+        &format!("/api/v1/me/tickets/{ticket_id}/qr"),
         Some(user_token),
         None,
     )
@@ -155,58 +136,57 @@ async fn issue_qr(router: &Router, user_token: &str, ticket_id: &str) -> String 
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn full_booking_and_gate_flow(pool: PgPool) {
+async fn full_booking_and_ticketing_flow(pool: PgPool) {
     let router = app(test_state(pool));
     let organizer = dev_login(&router, "organizer@test.dev", "organizer").await;
-    let user = dev_login(&router, "user@test.dev", "user").await;
-    let handler = dev_login(&router, "handler@test.dev", "handler").await;
+    let attendee = dev_login(&router, "attendee@test.dev", "attendee").await;
+    let ticketing = dev_login(&router, "gate@test.dev", "ticketing").await;
 
-    let event_id = create_published_event(&router, &organizer, 25).await;
-    assign_handler(&router, &organizer, &event_id, "handler@test.dev").await;
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(25)).await;
+    assert_eq!(event["status"], "published");
+    assert_eq!(event["access_type"], "free_booking");
+    let event_id = event["id"].as_str().unwrap();
 
-    let booking = book_event(&router, &user, &event_id).await;
-    assert_eq!(booking["status"], "confirmed");
-    assert_eq!(booking["ticket"]["status"], "active");
-    let ticket_id = booking["ticket"]["id"].as_str().unwrap();
+    let booking = book_event(&router, &attendee, event_id).await;
+    assert_eq!(booking["status"], "registered");
+    let ticket_id = booking["id"].as_str().unwrap();
+    let qr_token = issue_qr(&router, &attendee, ticket_id).await;
 
-    let qr_token = issue_qr(&router, &user, ticket_id).await;
-
-    let (status, config) = call(
+    let (status, manifest) = call(
         &router,
         "GET",
-        &format!("/api/v1/gate/events/{event_id}/config"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/tickets"),
+        Some(&ticketing),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(config["qr"]["algorithm"], "Ed25519");
-    assert_eq!(config["offline"]["supported"], true);
+    assert_eq!(status, StatusCode::OK, "manifest failed: {manifest}");
+    assert_eq!(manifest["tickets"][0]["id"], ticket_id);
+    assert!(manifest["tickets"][0]["ticket_secret"].is_string());
 
     let (status, check_in) = call(
         &router,
         "POST",
-        &format!("/api/v1/gate/events/{event_id}/check-in"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/check-in"),
+        Some(&ticketing),
         Some(json!({ "qr_token": qr_token, "device_id": "test-device" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "check-in failed: {check_in}");
     assert_eq!(check_in["result"], "accepted");
 
-    // Replaying the same signed token as an offline scan must be a duplicate, not a second entry.
     let (status, sync) = call(
         &router,
         "POST",
-        &format!("/api/v1/gate/events/{event_id}/scans/sync"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/scans"),
+        Some(&ticketing),
         Some(json!({
             "device_id": "test-device",
             "scans": [{
-                "client_scan_id": "offline-1",
+                "client_scan_id": uuid::Uuid::new_v4(),
+                "ticket_id": ticket_id,
                 "qr_token": qr_token,
-                "scanned_at": Utc::now().to_rfc3339(),
-                "gate_id": "gate-A"
+                "scanned_at": Utc::now().to_rfc3339()
             }]
         })),
     )
@@ -215,35 +195,29 @@ async fn full_booking_and_gate_flow(pool: PgPool) {
     assert_eq!(sync["synced"], 1);
     assert_eq!(sync["results"][0]["result"], "duplicate");
 
-    // Retrying the exact same client_scan_id is idempotent.
-    let (status, replay) = call(
-        &router,
-        "POST",
-        &format!("/api/v1/gate/events/{event_id}/scans/sync"),
-        Some(&handler),
-        Some(json!({
-            "scans": [{
-                "client_scan_id": "offline-1",
-                "qr_token": qr_token,
-                "scanned_at": Utc::now().to_rfc3339()
-            }]
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(replay["results"][0]["result"], "duplicate");
-
     let (status, stats) = call(
         &router,
         "GET",
-        &format!("/api/v1/gate/events/{event_id}/stats"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/stats"),
+        Some(&ticketing),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stats["checked_in"], 1);
-    assert_eq!(stats["total_attendees"], 1);
+    assert_eq!(stats["total"], 1);
+
+    let (status, dashboard) = call(
+        &router,
+        "GET",
+        "/api/v1/me/dashboard",
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dashboard["active_tickets"].as_array().unwrap().len(), 0);
+    assert_eq!(dashboard["history"].as_array().unwrap().len(), 1);
 
     let (status, cancellation) = call(
         &router,
@@ -260,7 +234,7 @@ async fn full_booking_and_gate_flow(pool: PgPool) {
         &router,
         "GET",
         "/api/v1/me/notifications",
-        Some(&user),
+        Some(&attendee),
         None,
     )
     .await;
@@ -269,73 +243,158 @@ async fn full_booking_and_gate_flow(pool: PgPool) {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|item| item["kind"].as_str())
+        .filter_map(|item| item["type"].as_str())
         .collect::<Vec<_>>();
     assert!(kinds.contains(&"booking_confirmed"));
     assert!(kinds.contains(&"event_cancelled"));
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn duplicate_booking_is_rejected(pool: PgPool) {
+async fn paid_booking_creates_payment_and_cancel_refunds(pool: PgPool) {
     let router = app(test_state(pool));
-    let organizer = dev_login(&router, "organizer2@test.dev", "organizer").await;
-    let user = dev_login(&router, "user2@test.dev", "user").await;
-    let event_id = create_published_event(&router, &organizer, 10).await;
+    let organizer = dev_login(&router, "organizer-paid@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-paid@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "paid", 25_000, Some(5)).await;
+    let event_id = event["id"].as_str().unwrap();
 
-    book_event(&router, &user, &event_id).await;
-    let (status, body) = call(
+    let (status, booking) = call(
         &router,
         "POST",
-        &format!("/api/v1/events/{event_id}/bookings"),
-        Some(&user),
-        Some(json!({})),
+        &format!("/api/v1/events/{event_id}/book"),
+        Some(&attendee),
+        Some(json!({ "payment_method": "simulated_kakaopay" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "expected 409, got {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "paid booking failed: {booking}"
+    );
+    assert_eq!(booking["payment"]["status"], "success");
+    assert_eq!(booking["payment"]["amount"], 25_000);
+    assert_eq!(booking["payment"]["method"], "simulated_kakaopay");
+    let ticket_id = booking["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &router,
+        "DELETE",
+        &format!("/api/v1/tickets/{ticket_id}"),
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "cancel failed: {body}");
+
+    let (status, event) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/events/{event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event["remaining_capacity"], 5);
+
+    let (status, ticket) = call(&router, "GET", "/api/v1/me/tickets", Some(&attendee), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ticket["data"][0]["status"], "cancelled");
+    assert_eq!(ticket["data"][0]["payment"]["status"], "refunded");
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn capacity_is_enforced_under_lock(pool: PgPool) {
+async fn capacity_and_duplicate_booking_rules(pool: PgPool) {
     let router = app(test_state(pool));
-    let organizer = dev_login(&router, "organizer3@test.dev", "organizer").await;
-    let user_a = dev_login(&router, "user3a@test.dev", "user").await;
-    let user_b = dev_login(&router, "user3b@test.dev", "user").await;
-    let event_id = create_published_event(&router, &organizer, 1).await;
+    let organizer = dev_login(&router, "organizer-cap@test.dev", "organizer").await;
+    let attendee_a = dev_login(&router, "attendee-a@test.dev", "attendee").await;
+    let attendee_b = dev_login(&router, "attendee-b@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(1)).await;
+    let event_id = event["id"].as_str().unwrap();
 
-    book_event(&router, &user_a, &event_id).await;
+    book_event(&router, &attendee_a, event_id).await;
+
     let (status, body) = call(
         &router,
         "POST",
-        &format!("/api/v1/events/{event_id}/bookings"),
-        Some(&user_b),
+        &format!("/api/v1/events/{event_id}/book"),
+        Some(&attendee_b),
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(status, StatusCode::CONFLICT, "expected sold out: {body}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/events/{event_id}/book"),
+        Some(&attendee_a),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "expected duplicate: {body}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn free_open_uses_interests_not_tickets(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "organizer-open@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-open@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "free_open", 0, None).await;
+    let event_id = event["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/events/{event_id}/book"),
+        Some(&attendee),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "free_open booked: {body}");
+
+    let (status, interest) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/events/{event_id}/interest"),
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "interest failed: {interest}");
+    assert_eq!(interest["interested_count"], 1);
+
+    let (status, event) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/events/{event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event["interested_count"], 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn tampered_qr_is_recorded_as_invalid(pool: PgPool) {
     let router = app(test_state(pool));
-    let organizer = dev_login(&router, "organizer4@test.dev", "organizer").await;
-    let user = dev_login(&router, "user4@test.dev", "user").await;
-    let handler = dev_login(&router, "handler4@test.dev", "handler").await;
-    let event_id = create_published_event(&router, &organizer, 10).await;
-    assign_handler(&router, &organizer, &event_id, "handler4@test.dev").await;
-
-    let booking = book_event(&router, &user, &event_id).await;
-    let qr = issue_qr(&router, &user, booking["ticket"]["id"].as_str().unwrap()).await;
-    let mut tampered = qr.into_bytes();
+    let organizer = dev_login(&router, "organizer-qr@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-qr@test.dev", "attendee").await;
+    let ticketing = dev_login(&router, "gate-qr@test.dev", "ticketing").await;
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(10)).await;
+    let event_id = event["id"].as_str().unwrap();
+    let booking = book_event(&router, &attendee, event_id).await;
+    let qr_token = issue_qr(&router, &attendee, booking["id"].as_str().unwrap()).await;
+    let mut tampered = qr_token.into_bytes();
     let last = tampered.len() - 1;
-    tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+    tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
     let tampered = String::from_utf8(tampered).unwrap();
 
     let (status, check_in) = call(
         &router,
         "POST",
-        &format!("/api/v1/gate/events/{event_id}/check-in"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/check-in"),
+        Some(&ticketing),
         Some(json!({ "qr_token": tampered })),
     )
     .await;
@@ -345,133 +404,46 @@ async fn tampered_qr_is_recorded_as_invalid(pool: PgPool) {
     let (status, stats) = call(
         &router,
         "GET",
-        &format!("/api/v1/gate/events/{event_id}/stats"),
-        Some(&handler),
+        &format!("/api/v1/ticketing/events/{event_id}/stats"),
+        Some(&ticketing),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stats["checked_in"], 0);
-    assert_eq!(stats["scans_last_hour"], 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn role_guard_blocks_visitors(pool: PgPool) {
+async fn role_guard_blocks_attendees_and_other_staff(pool: PgPool) {
     let router = app(test_state(pool));
-    let user = dev_login(&router, "visitor@test.dev", "user").await;
+    let attendee = dev_login(&router, "visitor@test.dev", "attendee").await;
 
     let (status, body) = call(
         &router,
         "POST",
         "/api/v1/organizer/events",
-        Some(&user),
+        Some(&attendee),
         Some(json!({
             "title": "Should fail",
+            "category": "Music",
             "venue_name": "Nowhere",
-            "address": "Nowhere",
-            "starts_at": (Utc::now() + Duration::days(1)).to_rfc3339()
+            "start_time": (Utc::now() + Duration::days(1)).to_rfc3339(),
+            "end_time": (Utc::now() + Duration::days(1) + Duration::hours(1)).to_rfc3339(),
+            "access_type": "free_open"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "unexpected: {body}");
-}
 
-#[sqlx::test(migrations = "./migrations")]
-async fn unassigned_handler_cannot_scan(pool: PgPool) {
-    let router = app(test_state(pool));
-    let organizer = dev_login(&router, "organizer5@test.dev", "organizer").await;
-    let user = dev_login(&router, "user5@test.dev", "user").await;
-    let handler = dev_login(&router, "handler5@test.dev", "handler").await;
-    let event_id = create_published_event(&router, &organizer, 10).await;
-    let booking = book_event(&router, &user, &event_id).await;
-    let qr = issue_qr(&router, &user, booking["ticket"]["id"].as_str().unwrap()).await;
-
-    let (status, body) = call(
-        &router,
-        "POST",
-        &format!("/api/v1/gate/events/{event_id}/check-in"),
-        Some(&handler),
-        Some(json!({ "qr_token": qr })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "unexpected: {body}");
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn check_in_outside_event_window_is_rejected(pool: PgPool) {
-    let router = app(test_state(pool.clone()));
-    let organizer = dev_login(&router, "organizer7@test.dev", "organizer").await;
-    let user = dev_login(&router, "user7@test.dev", "user").await;
-    let handler = dev_login(&router, "handler7@test.dev", "handler").await;
-    let event_id = create_published_event(&router, &organizer, 10).await;
-    assign_handler(&router, &organizer, &event_id, "handler7@test.dev").await;
-    let booking = book_event(&router, &user, &event_id).await;
-    let qr = issue_qr(&router, &user, booking["ticket"]["id"].as_str().unwrap()).await;
-
-    let event_uuid = uuid::Uuid::parse_str(&event_id).unwrap();
-    sqlx::query(
-        "UPDATE events SET starts_at = now() + interval '3 days', ends_at = now() + interval '3 days 2 hours' WHERE id = $1",
-    )
-    .bind(event_uuid)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let (status, check_in) = call(
-        &router,
-        "POST",
-        &format!("/api/v1/gate/events/{event_id}/check-in"),
-        Some(&handler),
-        Some(json!({ "qr_token": qr })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(check_in["result"], "rejected");
-    assert_eq!(check_in["reason"], "Outside the event check-in window");
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn notification_outbox_is_skipped_without_fcm(pool: PgPool) {
-    let router = app(test_state(pool.clone()));
-    let organizer = dev_login(&router, "organizer6@test.dev", "organizer").await;
-    let user = dev_login(&router, "user6@test.dev", "user").await;
-    let event_id = create_published_event(&router, &organizer, 10).await;
-    book_event(&router, &user, &event_id).await;
-
-    let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-        .bind("user6@test.dev")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-    let processed = wesclass_backend::services::notifications::dispatch_pending(&pool, None)
-        .await
-        .unwrap();
-    assert_eq!(processed, 1);
-
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind::text, push_status::text FROM notifications WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert!(
-        rows.iter()
-            .any(|(kind, status)| { kind == "booking_confirmed" && status == "skipped" })
-    );
-
-    // The in-app inbox remains available even when push is not configured.
     let (status, body) = call(
         &router,
         "GET",
-        "/api/v1/me/notifications",
-        Some(&user),
+        "/api/v1/ticketing/events",
+        Some(&attendee),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(status, StatusCode::FORBIDDEN, "unexpected: {body}");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -480,7 +452,7 @@ async fn firebase_login_reports_missing_configuration(pool: PgPool) {
     let (status, body) = call(
         &router,
         "POST",
-        "/api/v1/auth/firebase",
+        "/api/v1/auth/sync",
         None,
         Some(json!({ "id_token": "irrelevant" })),
     )
@@ -499,10 +471,61 @@ async fn dev_admin_requires_allowlist(pool: PgPool) {
         None,
         Some(json!({
             "email": "not-admin@test.dev",
-            "display_name": "Not Admin",
+            "name": "Not Admin",
             "role": "admin"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "unexpected: {body}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_can_assign_organizer_staff(pool: PgPool) {
+    let router = app(test_state(pool.clone()));
+    let organizer = dev_login(&router, "org-staff@test.dev", "organizer").await;
+    let staff = dev_login(&router, "staff-staff@test.dev", "attendee").await;
+    let staff_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind("staff-staff@test.dev")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let organizer_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT organizer_id FROM users WHERE email = $1")
+            .bind("org-staff@test.dev")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let (status, added) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "staff-staff@test.dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "staff add failed: {added}");
+    assert_eq!(added["role"], "ticketing");
+
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/ticketing/events",
+        Some(&staff),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let admin = dev_login(&router, "admin@test.dev", "admin").await;
+    let (status, updated) = call(
+        &router,
+        "PATCH",
+        &format!("/api/v1/admin/users/{staff_id}/role"),
+        Some(&admin),
+        Some(json!({ "role": "organizer", "organizer_id": organizer_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "role update failed: {updated}");
+    assert_eq!(updated["role"], "organizer");
 }

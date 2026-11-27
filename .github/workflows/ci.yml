@@ -8,7 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  DATABASE_URL: postgres://postgres:postgres@localhost:5432/wesclass_test
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/seoroute_test
 
 jobs:
   test:
@@ -19,11 +19,12 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: wesclass_test
+          POSTGRES_DB: seoroute_test
+          TZ: Asia/Seoul
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d wesclass_test"
+          --health-cmd "pg_isready -U postgres -d seoroute_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
@@ -45,5 +46,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Tests
+      - name: Rust tests
         run: cargo test --all-targets
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Database rule tests (SeoRouteDB)
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE seoroute_rules"
+          RULES_URL="postgres://postgres:postgres@localhost:5432/seoroute_rules"
+          psql "$RULES_URL" -v ON_ERROR_STOP=1 -f migrations/20261124000001_init_schema.sql
+          psql "$RULES_URL" -v ON_ERROR_STOP=1 -f migrations/20261128000001_ops.sql
+          psql "$RULES_URL" -v ON_ERROR_STOP=1 -f scripts/seed.sql
+          psql "$RULES_URL" -v ON_ERROR_STOP=1 -f scripts/db_rules_test.sql 2>&1 | tee /tmp/db_rules.log
+          grep -q "ALL TESTS PASSED" /tmp/db_rules.log

@@ -1,57 +1,51 @@
-# WesClass Backend — Implementation Plan
+# SeoRoute Backend — Implementation Plan
 
-**Project:** WesClass — Seoul urban event discovery, booking, and offline-capable gate management
-**Role:** Backend Engineer (Rust + PostgreSQL)
-**Plan date:** 2026-11-07
-**Status:** Sprint 1 implementation complete in this repository; plan covers Sprints 2–5.
+**Project:** SeoRoute / WesClass — Seoul event discovery, booking, and offline-capable gate management
+**Role:** Backend Engineer (Miko)
+**Plan date:** 2026-11-28
+**Database source of truth:** [`WesClass/SeoRouteDB`](https://github.com/WesClass/SeoRouteDB) (DB Engineer: Riodino)
 
 ---
 
 ## 1. Product context
 
-WesClass unifies three things that are currently fragmented for visitors in Seoul:
+SeoRoute unifies three flows for visitors in Seoul:
 
-1. **Discovery** — official Seoul events ingested automatically from the Seoul Open Data Plaza
-   `culturalEventInfo` API, enriched with weather risk from Open-Meteo.
-2. **Booking** — one-tap booking with a simulated payment step (real payment gateways are explicitly
-   out of scope) and a signed QR ticket.
-3. **Gate management** — an event-day handler scans tickets with an Android CameraX client. The gate
-   must keep working when the venue network is congested, then sync scans asynchronously.
+1. **Discovery** — official events ingested from Seoul Open Data Plaza `culturalEventInfo`, enriched
+   with Open-Meteo rain risk.
+2. **Booking / interest** — `free_open` events use an “Interested” button; `free_booking` and `paid`
+   events issue tickets (paid uses simulated payment only).
+3. **Gate management** — ticketing staff scan a rotating HMAC QR code. Scanning must keep working
+   offline and sync later under congested venue networks.
 
-Three roles drive access control:
-
-| Role | Capabilities |
-| --- | --- |
-| `user` | Google/Firebase login, discover events, book/cancel, receive weather and cancellation alerts, show QR ticket |
-| `organizer` | Create/publish/cancel events, track attendees, assign handlers to gates, broadcast cancellations |
-| `handler` | View assigned events, fetch the offline verification key, scan/check-in tickets, sync offline scans |
-| `admin` | Role administration, manual sync triggers, operational visibility |
+Roles from SeoRouteDB: `attendee`, `organizer`, `ticketing`, `admin`. Organizer and ticketing accounts
+belong to an `organizers` row.
 
 ---
 
-## 2. Backend scope and boundaries
+## 2. Backend scope
 
 ### In scope
 
 - REST API for the Android client (Kotlin + Jetpack Compose).
-- Firebase ID-token exchange and local JWT session issuance.
-- PostgreSQL schema, migrations, constraints, and indexes.
-- Seoul Open Data Plaza ingestion worker (idempotent upsert).
-- Open-Meteo weather enrichment worker (event-time forecast + rain risk).
-- Event cancellation broadcasts and notification outbox.
-- Ed25519-signed, short-lived QR tickets that can be verified offline by the gate client.
-- Idempotent offline scan synchronization.
-- Simulated payment records (`payment_status`, simulated reference).
+- Firebase ID-token verification and local JWT session.
+- SeoRouteDB schema, migrations, seed, database-rule tests.
+- Seoul Open Data Plaza ingestion worker (idempotent `(source, external_id)` upsert).
+- Open-Meteo weather worker for outdoor events in the next 48 h.
+- Interest, booking, simulated payment, cancellation/refund.
+- Dynamic HMAC-SHA256 QR tickets and offline ticket manifest.
+- Idempotent offline scan sync with earliest-scan-wins conflict resolution.
+- Organizer event management, attendee tracking, ticketing-staff management.
+- Notification inbox with best-effort FCM push.
 - Dev login for QA/demo when explicitly enabled.
-- Tests, seed data, Docker/CI configuration, and API documentation.
+- Seed data, smoke test, Docker/CI, API contract.
 
 ### Out of scope (per proposal)
 
-- iOS or web clients.
 - Real payment gateway integration.
-- Naver Map rendering (client-side SDK; backend only stores coordinates).
-- Firebase Cloud Messaging credentials are optional; notifications are persisted and are pushed when
-  FCM is configured.
+- iOS/web clients.
+- Naver Map rendering (client SDK; backend stores coordinates).
+- FCM delivery outbox (schema has an inbox but no push-delivery table; push is best effort).
 
 ---
 
@@ -59,310 +53,184 @@ Three roles drive access control:
 
 ```
 Android app (Kotlin/Compose)
-        │  HTTPS / JSON, Bearer JWT
+        │ HTTPS / JSON, Bearer JWT
         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  wesclass-backend (Rust, axum + tokio)                      │
+│  seoroute-backend (Rust, axum + tokio)                      │
 │                                                             │
-│  HTTP layer ── auth extractors (RBAC) ── handlers           │
+│  HTTP routes ── auth extractors (RBAC) ── handlers          │
 │       │                                                     │
-│  Services: bookings · tickets (Ed25519) · notifications     │
-│            seoul sync · weather · FCM                       │
+│  Services: bookings · HMAC tickets · notifications · FCM    │
+│            Seoul sync · Open-Meteo                          │
 │       │                                                     │
-│  sqlx (runtime queries)                                     │
+│  sqlx (runtime queries, parameterized)                      │
 └───────┬───────────────────────────────┬─────────────────────┘
         │                               │
-  PostgreSQL 16+                 External APIs
-  (events, bookings, tickets,    · Seoul Open Data Plaza
-   scans, weather, outbox)       · Open-Meteo
-                                 · Google securetoken JWKS
-                                 · Firebase Cloud Messaging (optional)
+  PostgreSQL (SeoRouteDB)         External APIs
+  organizers/users/events         · Seoul Open Data Plaza
+  tickets/payments/scans          · Open-Meteo
+  interests/notifications         · Google securetoken JWKS
+                                  · Firebase Cloud Messaging
 ```
 
-**Background workers** run inside the API process (separate tokio tasks, safe to run in one replica):
+Background workers run inside the API process and are safe to run in one or more replicas:
 
-| Worker | Default cadence | Behavior |
+| Worker | Cadence | Behavior |
 | --- | --- | --- |
-| Seoul event sync | every 6 h, first run after 15 s | paginated fetch, hash-based external ID, upsert, sync-run audit |
-| Weather refresh | every 30 min | upcoming events within 72 h, max 50/run, 3 h per-event cache, high-risk alerts |
-| Notification dispatcher | every 15 s | claims up to 50 `pending` rows with `FOR UPDATE SKIP LOCKED`, sends FCM if configured, otherwise marks `skipped` |
+| Seoul sync | every 6 h, first after 15 s | advisory lock, paginated fetch, UPSERT, `sync_runs` audit |
+| Weather refresh | every 30 min | outdoor events in next 48 h, stale after 3 h, max 50/run |
+| FCM push | on event | best-effort after notification rows commit |
 
-Workers are disabled with `RUN_WORKERS=false` (tests, migrations-only jobs). Manual triggers exist under
-`/api/v1/admin/*`.
+`RUN_WORKERS=false` disables both loops for tests/migrations-only jobs.
 
 ---
 
-## 4. Technical decisions
+## 4. Database (SeoRouteDB)
 
-| Decision | Choice | Rationale |
-| --- | --- | --- |
-| Language/runtime | Rust 2024, tokio | Required by proposal; memory safety and high async throughput |
-| HTTP framework | axum 0.8 | First-class tokio/tower integration, typed extractors, low overhead |
-| DB access | sqlx 0.8, runtime queries | Async, compile-time-safe migrations, no ORM lock-in; runtime queries keep builds DB-free |
-| DB | PostgreSQL 16+ | Required by proposal; transactional capacity control, partial indexes, `SKIP LOCKED` |
-| Session auth | Firebase ID token → local HS256 JWT | Firebase handles Google OAuth; backend still validates tokens and enforces RBAC itself |
-| Offline gate | Ed25519 signatures + short TTL + idempotent scan sync | Gate verifies ticket authenticity without network; sync resolves status conflicts |
-| Push | Notification outbox + optional FCM HTTP v1 | Cancellation/weather alerts never lost if FCM is down or unconfigured |
-| Deployment | Single stateless container + managed Postgres | Workers coordinate through DB locks; horizontally safe |
-| API docs | Markdown contract + smoke script | Enough for the Android team; OpenAPI can be generated later without coupling code |
+The team schema is vendored verbatim as `migrations/20261124000001_init_schema.sql`. Key rules enforced
+by PostgreSQL:
 
-### Why Ed25519 for offline validation
+- roles: `attendee | organizer | ticketing | admin`; organizer/ticketing require `organizer_id`, the
+  other roles require it to be null;
+- `free_open` has null capacity/remaining and price 0;
+- `free_booking` has capacity > 0, price 0; `paid` has capacity > 0, price > 0;
+- `remaining_capacity BETWEEN 0 AND capacity` (anti-overbooking);
+- one active ticket per user/event (`uq_tickets_active_per_user_event`);
+- `ticket_secret` unique; attended tickets require `scanned_at`; cancelled tickets require
+  `cancelled_at`;
+- Seoul events unique on `(source, external_id)`, so sync is idempotent;
+- scans unique on `client_scan_id` (UUID) for offline retry safety.
 
-The gate client downloads the **public key** while it still has connectivity (`GET /gate/events/{id}/config`).
-Each QR token is a compact `base64url(payload).base64url(signature)` value with a short expiry. The handler
-device can therefore verify that a ticket was issued by the backend with no network at scan time. Ticket
-status (cancelled/refunded/already used) is reconciled when scans sync; duplicate scans are recognized by
-both `client_scan_id` and ticket state. Private keys never leave the server.
+ERD: `organizers → users/events`, `users/events → event_interests`, `users/events → tickets`,
+`tickets → payments`, `tickets/events → ticket_scans`, `users → device_tokens/notifications`.
+
+Only additive backend table: `sync_runs` (`migrations/20261128000001_ops.sql`) for ingestion health.
 
 ---
 
-## 5. Data model
+## 5. API surface
+
+Base path `/api/v1`. Full contract in [`docs/API.md`](API.md).
+
+| Area | Endpoints |
+| --- | --- |
+| Auth | `POST /auth/sync`, `/auth/firebase`, `/auth/dev` |
+| Me | `GET/PATCH /me`, `/me/dashboard`, `/me/tickets`, `/me/tickets/{id}/qr`, `/me/interests`, `/me/notifications`, `/me/device-tokens` |
+| Discovery | `GET /events`, `/events/{id}`, `/events/{id}/weather`, `/meta/filters` |
+| Interest | `POST/DELETE /events/{id}/interest` |
+| Booking | `POST /events/{id}/book`, `DELETE /tickets/{id}` |
+| Organizer | `GET/PUT /organizer/profile`, CRUD `/organizer/events`, cancel, attendees, `/organizer/staff` |
+| Ticketing | `GET /ticketing/events`, manifest `/tickets`, `/stats`, `/check-in`, `/scans` |
+| Admin | role assignment, users/organizers, sync triggers, sync runs, stats |
+| Health | `/health`, `/ready` |
+
+### Dynamic QR
+
+`ticket_secret` is a random 32-byte hex value. The QR is:
 
 ```
-users ─┬─ organizer_profiles
-       ├─ bookings ─── tickets ─── scans
-       ├─ push_tokens
-       └─ notifications
-events ─┬─ bookings
-        ├─ tickets
-        ├─ weather_snapshots (1:1 latest)
-        ├─ gate_assignments
-        └─ scans
-sync_runs (operational audit)
+counter = floor(unix_time / QR_PERIOD_SECS)   // 15 s
+token   = ticket_id + ":" + hex(HMAC-SHA256(ticket_secret, counter))
 ```
 
-Key invariants enforced in PostgreSQL, not only in application code:
-
-- One **active** booking per user/event: partial unique index `WHERE status <> 'cancelled'`.
-- One ticket per booking (`UNIQUE booking_id`).
-- One scan per `client_scan_id` (offline sync idempotency).
-- Capacity is checked under `SELECT … FOR UPDATE` on the event row.
-- Only `published` events are publicly visible and bookable.
-- Imported events are unique on `(external_source, external_id)`.
-- All timestamps are `timestamptz`; event times are interpreted in Asia/Seoul (UTC+9, no DST).
+The attendee app regenerates it; the gate accepts ±1 window. The server re-verifies at sync time,
+distinguishes `expired` from `invalid`, and applies earliest-scan-wins. The manifest endpoint exposes
+secrets only to ticketing/organizer staff of that organizer and admins.
 
 ---
 
-## 6. API surface
+## 6. Security
 
-Base path: `/api/v1`. Auth: `Authorization: Bearer <jwt>` unless marked public.
-
-### Public / discovery
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/health`, `/ready` | liveness / DB readiness |
-| GET | `/events` | filter by `q`, `district`, `category`, `is_free`, `from`, `to`; sort/paginate |
-| GET | `/events/{id}` | detail with capacity and latest weather |
-| GET | `/events/{id}/weather` | latest forecast snapshot and rain risk |
-| GET | `/meta/filters` | distinct districts/categories for filter UI |
-
-### Auth and profile
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| POST | `/auth/firebase` | exchange Firebase ID token for WesClass JWT |
-| POST | `/auth/dev` | QA-only login (`DEV_AUTH_ENABLED=true`) |
-| GET | `/me` | current user + organizer profile |
-| PATCH | `/me` | display name / photo |
-| POST | `/me/push-token` | register FCM device token |
-| DELETE | `/me/push-token` | unregister token |
-| GET | `/me/notifications` | notification inbox |
-| POST | `/me/notifications/{id}/read` | mark read |
-
-### Booking and tickets
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| POST | `/events/{id}/bookings` | one-tap booking (simulated payment) |
-| GET | `/me/bookings` | my bookings |
-| DELETE | `/me/bookings/{id}` | cancel while event has not started |
-| GET | `/me/tickets` | my tickets |
-| GET | `/me/tickets/{id}/qr` | short-lived signed QR token |
-
-### Organizer
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| PUT | `/organizer/profile` | organization details |
-| POST | `/organizer/events` | create draft |
-| GET | `/organizer/events` | own events incl. drafts |
-| PATCH | `/organizer/events/{id}` | edit draft/published event |
-| POST | `/organizer/events/{id}/publish` | validate + publish |
-| POST | `/organizer/events/{id}/cancel` | cancel, notify all attendees |
-| GET | `/organizer/events/{id}/attendees` | attendee and ticket status |
-| POST | `/organizer/events/{id}/handlers` | assign handler + gate ID |
-| DELETE | `/organizer/events/{id}/handlers/{handler_id}` | remove assignment |
-
-### Event-day gate
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/gate/events` | events/gates assigned to me |
-| GET | `/gate/events/{id}/config` | event info + Ed25519 public key + TTL policy |
-| POST | `/gate/events/{id}/check-in` | online check-in |
-| POST | `/gate/events/{id}/scans/sync` | batch offline scans (≤ 200, idempotent) |
-| GET | `/gate/events/{id}/stats` | checked-in / remaining counts |
-
-### Admin / operations
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| PATCH | `/admin/users/{id}/role` | assign `user`/`organizer`/`handler`/`admin` |
-| POST | `/admin/sync/seoul` | trigger Seoul import |
-| POST | `/admin/sync/weather` | trigger weather refresh |
-| GET | `/admin/sync-runs` | ingestion audit |
-| GET | `/admin/stats` | platform counters |
+- JWT HS256, issuer-checked, role re-read from DB on each request.
+- Firebase ID tokens verified against Google JWKS with audience/issuer checks; cache 6 h.
+- `DEV_AUTH_ENABLED=false` in production; admin dev login restricted to `ADMIN_EMAILS`.
+- Organizer endpoints scope by `organizer_id`; admins bypass for support.
+- Ticketing access is organizer-scoped; no global gate assignment table.
+- SQL is parameterized; dynamic filters use `QueryBuilder`.
+- Simulated payment only; amounts/rules enforced by PostgreSQL.
+- Ticket secrets are bearer credentials: owner-only QR endpoint, staff-only manifest endpoint,
+  encrypted storage on Android, never logged.
+- CORS configurable; production refuses default secrets.
 
 ---
 
-## 7. Security and abuse controls
+## 7. Sprint plan
 
-- Every JWT is checked for signature, expiry, issuer, and active user on each request.
-- Firebase ID tokens are verified against Google's JWKS with audience/issuer validation; JWKS cached 6 h.
-- Role is loaded from the database, so revoking a role takes effect immediately.
-- `DEV_AUTH_ENABLED=false` by default; dev login is compiled in but unreachable in production config.
-- Secrets are env-only. The server refuses to start in `APP_ENV=production` with default secrets.
-- QR token TTL 120 s (configurable, max 300 s), 60 s clock skew allowance.
-  Tokens are bound to ticket + event; tampering or reuse for another event fails verification.
-- QR endpoint only returns tokens for the authenticated owner with an active ticket.
-- Offline batch size capped at 200; each item is idempotent; unknown/tampered tokens are recorded as
-  `invalid` without leaking whether a ticket exists.
-- SQL is parameterized; event updates are scoped by `organizer_id`.
-- CORS is configurable (default `*` only for local development).
-- Request IDs and structured logs support incident tracing.
+### Sprint 1 — 2026-11-03 → 11-08 · Foundation
 
----
+- [x] Repository, Rust/axum skeleton, config, error envelope, health.
+- [x] Auth (Firebase + dev), JWT, RBAC.
+- [x] Initial event/booking/QR implementation.
+- [x] CI/Docker skeleton.
 
-## 8. Sprint plan
+### Sprint 2 — 2026-11-09 → 11-15 · Integrations
 
-### Sprint 1 — 2026-11-03 → 2026-11-08 · Foundation (this repository)
+- [x] Firebase login exchange.
+- [x] Seoul Open Data JSON/XML parser + idempotent sync.
+- [x] Open-Meteo weather + alerts.
+- [ ] Validate field mapping against a live Seoul API key.
+- [ ] Firebase project end-to-end on a physical device.
 
-- [x] Repository layout, Rust workspace, CI skeleton, Docker/Compose.
-- [x] PostgreSQL schema + migrations + seed data.
-- [x] axum app skeleton, config, error envelope, tracing, health/readiness.
-- [x] Auth (Firebase exchange + dev login), JWT, RBAC extractors.
-- [x] Event discovery API and organizer event CRUD.
-- [x] Booking + ticket issuance.
-- [x] Ed25519 QR issue/verify and gate check-in/sync API.
-- [x] Background worker skeletons + integrations.
-- [x] Tests and smoke script.
-- [x] API contract for the Android team.
+### Sprint 3 — 2026-11-16 → 11-22 · Feature completion
 
-**Exit criteria:** `cargo test` green, smoke flow completes against a real PostgreSQL, Android team can
-integrate against documented endpoints.
+- [x] Organizer event CRUD, cancel broadcasts, attendees.
+- [x] Free-open interests.
+- [x] Simulated payments + refunds.
+- [x] Offline manifest and scan sync.
+- [ ] FCM with production service account on devices.
 
-### Sprint 2 — 2026-11-09 → 2026-11-15 · Integrations
+### Sprint 4 — 2026-11-23 → 11-29 · SeoRouteDB alignment & hardening
 
-- [ ] Connect live Seoul Open Data Plaza key; validate field mappings on real payloads.
-- [ ] Validate Open-Meteo risk thresholds with PM/QA on sample event days.
-- [ ] Firebase project configuration end-to-end (Android Google login → backend JWT).
-- [ ] Load test discovery + booking (target: 200 rps reads, p95 < 200 ms locally).
-- [ ] Client feedback round on error codes and pagination.
+- [x] Replace backend schema with SeoRouteDB migration and seed.
+- [x] Adapt roles (`attendee/organizer/ticketing/admin`), organizers, access types.
+- [x] Replace Ed25519 QR with `ticket_secret` HMAC dynamic QR per DB design.
+- [x] Adapt weather inline fields and interests.
+- [x] Rewrite integration tests and smoke flow.
+- [x] Run SeoRouteDB's 19 database rule tests (`scripts/db_rules_test.sql`).
+- [ ] Android end-to-end integration on device.
+- [ ] Staging deployment and monitoring.
 
-### Sprint 3 — 2026-11-16 → 2026-11-22 · Feature completion
+### Sprint 5 — 2026-11-30 → 12-06 · Demo readiness
 
-- [ ] Organizer dashboard aggregates and CSV export (if PM requests).
-- [ ] FCM push with production service account; verify cancellation and weather alerts on devices.
-- [ ] Gate offline flow on physical devices (airplane mode scan → online sync).
-- [ ] QA test cases for RBAC negative paths and QR tamper/replay.
-- [ ] Rate limiting / gateway policy review.
-
-### Sprint 4 — 2026-11-23 → 2026-11-29 · Integration and hardening
-
-- [ ] End-to-end tests with the Android client.
-- [ ] Fix QA findings; add indexes based on slow-query log.
-- [ ] Backup/restore and migration rehearsal.
-- [ ] Deploy staging; configure monitoring/alerts (5xx, sync failures, notification backlog).
-
-### Sprint 5 — 2026-11-30 → 2026-12-06 · Demo readiness
-
-- [ ] Freeze API, seed demo events/bookings, warm cache.
-- [ ] Demo runbook (organizer creates event → user books → handler scans offline → sync).
+- [ ] Freeze API and seed demo events.
+- [ ] Demo runbook: organizer creates → attendee books → ticketing scans offline → sync → cancel.
 - [ ] Production deployment and on-call checklist.
-- [ ] Final defect triage.
+- [ ] Final QA triage.
 
 ---
 
-## 9. Testing and quality gates
+## 8. Testing
 
 | Layer | Coverage |
 | --- | --- |
-| Unit | QR sign/verify, tamper/expiry/wrong-event, date parsing, weather risk rules, password-free auth claims |
-| Integration (`sqlx::test`) | dev login → create/publish event → book → QR → gate check-in → duplicate sync |
-| Negative paths | duplicate booking, over-capacity, wrong role, tampered QR, cancelled event check-in |
-| Smoke | `scripts/smoke.sh` against a running server + PostgreSQL |
+| Unit | HMAC QR generation/verify/skew/expiry/tamper, Seoul date/JSON/XML parsing, weather risk, JWT |
+| Integration (`sqlx::test`) | full booking → manifest → check-in → sync → cancel → notifications; free_open interest; paid/refund; quota; duplicate; role guards; staff assignment |
+| Database rules | SeoRouteDB's 19 constraints/query tests, run after migrations+seed |
+| Smoke | `scripts/smoke.sh` against a live server + PostgreSQL |
 | Static | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` |
-| CI | GitHub Actions with PostgreSQL service; migrations on fresh DB |
-
-**Definition of done:** migrations apply cleanly to an empty DB; all tests pass; smoke script passes;
-README documents every env var; no secrets in the repository; API errors use one stable envelope.
 
 ---
 
-## 10. Operations
+## 9. Operations
 
-### Environments
-
-| Variable | Required | Default | Notes |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | yes | local dev URL | PostgreSQL connection string |
-| `BIND_ADDR` | no | `0.0.0.0:8080` | listen address |
-| `APP_ENV` | no | `development` | `production` enforces strong secrets |
-| `JWT_SECRET` | prod | dev secret | HS256 signing key, ≥ 32 bytes in prod |
-| `JWT_TTL_HOURS` | no | `24` | session lifetime |
-| `DEV_AUTH_ENABLED` | no | `true` in dev | must be `false` in production |
-| `ADMIN_EMAILS` | no | — | comma-separated; auto-promote on login |
-| `FIREBASE_PROJECT_ID` | for real auth | — | audience/issuer validation |
-| `SEOUL_OPEN_API_KEY` | for ingestion | — | sync skipped when absent |
-| `SEOUL_API_BASE` | no | `http://openapi.seoul.go.kr:8088` | |
-| `OPEN_METEO_BASE` | no | `https://api.open-meteo.com` | |
-| `TICKET_SIGNING_KEY` | prod | derived from JWT secret | base64url 32-byte Ed25519 seed |
-| `QR_TTL_SECS` | no | `120` | capped at 300 |
-| `RUN_WORKERS` | no | `true` | disable for tests |
-| `SEOUL_SYNC_INTERVAL_SECS` | no | `21600` | 6 h |
-| `WEATHER_REFRESH_INTERVAL_SECS` | no | `1800` | 30 min |
-| `NOTIFICATION_INTERVAL_SECS` | no | `15` | outbox poll |
-| `CORS_ORIGINS` | no | `*` | comma-separated origins |
-| `FCM_PROJECT_ID` | optional | — | push |
-| `FCM_CLIENT_EMAIL` | optional | — | service account |
-| `FCM_PRIVATE_KEY` | optional | — | PEM with `\n` escapes |
-| `LOG_FORMAT` | no | `pretty` | `json` in production |
-
-### Deployment
-
-- Multi-stage Docker build (distroless runtime), migrations run at startup.
-- Managed PostgreSQL with `pg_stat_statements`; daily backups.
-- Health probes: `/health` (liveness) and `/ready` (DB).
-- Alert on 5xx rate, sync failures, and notification backlog > 500 for 10 min.
+- Migrations run at startup; SeoRouteDB migration is vendored.
+- `sync_runs` audit exposed via `/admin/sync-runs`.
+- Workers use DB advisory locks/deduplication; FCM push is best-effort and the inbox is authoritative.
+- Health probes `/health` and `/ready`.
+- Production checklist: strong secrets, `DEV_AUTH_ENABLED=false`, Firebase project, Seoul key, FCM
+  service account, CORS origins, JSON logs, backups, DB timezone `Asia/Seoul` or UTC.
 
 ---
 
-## 11. Risks and mitigations
+## 10. Risks and mitigations
 
-| Risk | Impact | Mitigation |
-| --- | --- | --- |
-| Seoul API schema drift / XML vs JSON | Import stops | Dual JSON/XML parsing, tolerant date/payload parsing, sync-run audit, per-row skip with logs |
-| Venue coordinates missing | No weather | Weather skipped; client geocodes with Naver; manual organizer events require coordinates |
-| Congested venue network | Gate stalls | Ed25519 offline verification, batch idempotent sync, capped batch size |
-| QR screenshot sharing | Ticket reuse | 120 s TTL, server-side ticket state, duplicate scan detection, optional handler identity in scans |
-| Capacity race | Overselling | Event row lock inside transaction; DB partial unique indexes |
-| FCM outage | Alerts not pushed | Persisted inbox + retryable outbox (`pending`/`failed`) |
-| Real payment expectations | Scope creep | Explicit simulated payment status/reference; gateway excluded per proposal |
-| Single-process workers during scale-out | Duplicate syncs | Advisory lock for sync workers (implemented) + DB-backed idempotent upserts |
-
----
-
-## 12. Deliverables in this repository
-
-```
-docs/IMPLEMENTATION_PLAN.md   this plan
-docs/API.md                   request/response contract + curl examples
-migrations/                   PostgreSQL schema
-src/                          axum application, services, workers
-scripts/seed.sql              demo data (events, users)
-scripts/smoke.sh              end-to-end API smoke test
-tests/                        integration tests
-Dockerfile, compose.yaml      deployment
-.github/workflows/ci.yml      format, clippy, tests
-```
+| Risk | Mitigation |
+| --- | --- |
+| Seoul API schema drift / XML vs JSON | Dual parser, tolerant date parsing, sync-run audit, row-level skip |
+| Missing coordinates | Weather skipped; client can use Naver Map; manual organizer events supply coordinates |
+| Venue network congestion | Offline manifest + HMAC local validation + idempotent batch sync |
+| QR screenshot sharing | 15 s rotation, ±1 window, server early-scan-wins, duplicate detection |
+| Capacity race | atomic `UPDATE … WHERE remaining_capacity > 0` in a transaction |
+| FCM outage | Notifications persisted in inbox; push is best effort |
+| Secrets on scanner devices | Organizer-scoped manifest, encrypted Room DB, short-lived dynamic QR |
+| Seed placeholders vs real Firebase UIDs | Firebase login adopts UID by matching email on first login |

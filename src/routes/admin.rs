@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
-use crate::extract::{ApiJson, ApiPath};
-use crate::models::{SyncRun, User, UserRole};
+use crate::extract::{ApiJson, ApiPath, ApiQuery};
+use crate::models::{Organizer, SyncRun, User, UserRole};
 use crate::services::seoul::SeoulClient;
 use crate::services::weather;
 use crate::state::AppState;
@@ -19,6 +19,11 @@ use crate::state::AppState;
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/admin/users/{id}/role", patch(update_role))
+        .route("/admin/users", get(list_users))
+        .route(
+            "/admin/organizers",
+            get(list_organizers).post(create_organizer),
+        )
         .route("/admin/sync/seoul", post(trigger_seoul_sync))
         .route("/admin/sync/weather", post(trigger_weather_refresh))
         .route("/admin/sync-runs", get(list_sync_runs))
@@ -36,6 +41,7 @@ fn require_admin(user: &User) -> ApiResult<()> {
 #[derive(Debug, Deserialize)]
 struct UpdateRoleRequest {
     role: UserRole,
+    organizer_id: Option<Uuid>,
 }
 
 async fn update_role(
@@ -49,32 +55,126 @@ async fn update_role(
         return Err(AppError::conflict("You cannot remove your own admin role"));
     }
 
-    let mut tx = state.db.begin().await?;
+    let target = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::not_found("User not found"))?;
+
+    let organizer_id = match request.role {
+        UserRole::Organizer | UserRole::Ticketing => {
+            let organizer_id = request
+                .organizer_id
+                .or(target.organizer_id)
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "organizer_id is required for organizer and ticketing roles",
+                    )
+                })?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizers WHERE id = $1)")
+                    .bind(organizer_id)
+                    .fetch_one(&state.db)
+                    .await?;
+            if !exists {
+                return Err(AppError::not_found("Organizer not found"));
+            }
+            Some(organizer_id)
+        }
+        UserRole::Attendee | UserRole::Admin => None,
+    };
+
     let updated = sqlx::query_as::<_, User>(
-        "UPDATE users SET role = $2, updated_at = now() WHERE id = $1 RETURNING *",
+        r#"
+        UPDATE users
+        SET role = $2, organizer_id = $3, updated_at = now()
+        WHERE id = $1
+        RETURNING *
+        "#,
     )
     .bind(user_id)
     .bind(request.role)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("User not found"))?;
-
-    if updated.role == UserRole::Organizer {
-        sqlx::query(
-            r#"
-            INSERT INTO organizer_profiles (user_id, organization_name)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO NOTHING
-            "#,
-        )
-        .bind(updated.id)
-        .bind(&updated.display_name)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-
+    .bind(organizer_id)
+    .fetch_one(&state.db)
+    .await?;
     Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct UserQuery {
+    role: Option<UserRole>,
+    organizer_id: Option<Uuid>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    CurrentUser(admin): CurrentUser,
+    ApiQuery(query): ApiQuery<UserQuery>,
+) -> ApiResult<Json<Vec<User>>> {
+    require_admin(&admin)?;
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT * FROM users WHERE 1=1");
+    if let Some(role) = query.role {
+        qb.push(" AND role = ").push_bind(role);
+    }
+    if let Some(organizer_id) = query.organizer_id {
+        qb.push(" AND organizer_id = ").push_bind(organizer_id);
+    }
+    qb.push(" ORDER BY created_at DESC LIMIT 200");
+    let users = qb.build_query_as::<User>().fetch_all(&state.db).await?;
+    Ok(Json(users))
+}
+
+async fn list_organizers(
+    State(state): State<AppState>,
+    CurrentUser(admin): CurrentUser,
+) -> ApiResult<Json<Vec<Organizer>>> {
+    require_admin(&admin)?;
+    let organizers = sqlx::query_as::<_, Organizer>(
+        "SELECT * FROM organizers ORDER BY is_system DESC, name ASC LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(organizers))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateOrganizerRequest {
+    name: String,
+    certification_number: Option<String>,
+    support_email: Option<String>,
+    support_phone: Option<String>,
+}
+
+async fn create_organizer(
+    State(state): State<AppState>,
+    CurrentUser(admin): CurrentUser,
+    ApiJson(request): ApiJson<CreateOrganizerRequest>,
+) -> ApiResult<(StatusCode, Json<Organizer>)> {
+    require_admin(&admin)?;
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err(AppError::validation(
+            "name must be between 1 and 200 characters",
+        ));
+    }
+    let organizer = sqlx::query_as::<_, Organizer>(
+        r#"
+        INSERT INTO organizers (name, certification_number, support_email, support_phone)
+        VALUES ($1, $2, $3, $4)
+        RETURNING *
+        "#,
+    )
+    .bind(name)
+    .bind(
+        request
+            .certification_number
+            .map(|value| value.trim().to_string()),
+    )
+    .bind(request.support_email.map(|value| value.trim().to_string()))
+    .bind(request.support_phone.map(|value| value.trim().to_string()))
+    .fetch_one(&state.db)
+    .await?;
+    Ok((StatusCode::CREATED, Json(organizer)))
 }
 
 async fn trigger_seoul_sync(
@@ -99,7 +199,7 @@ async fn trigger_seoul_sync(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "status": "started", "source": "seoul_open_data" })),
+        Json(json!({ "status": "started", "source": "seoul_api" })),
     ))
 }
 
@@ -108,11 +208,9 @@ async fn trigger_weather_refresh(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     require_admin(&user)?;
-    let pool = state.db.clone();
-    let http = state.http.clone();
-    let base = state.config.open_meteo_base.clone();
+    let state = state.clone();
     tokio::spawn(async move {
-        match weather::refresh_due(&pool, &http, &base).await {
+        match weather::refresh_due(&state).await {
             Ok(refreshed) => tracing::info!(refreshed, "manual weather refresh finished"),
             Err(error) => tracing::error!(error = %error, "manual weather refresh failed"),
         }
@@ -139,11 +237,12 @@ async fn list_sync_runs(
 #[derive(Debug, FromRow, Serialize)]
 struct AdminStats {
     users: i64,
+    organizers: i64,
     published_events: i64,
-    active_bookings: i64,
-    checked_in_tickets: i64,
-    pending_notifications: i64,
-    failed_notifications: i64,
+    active_tickets: i64,
+    attended_tickets: i64,
+    interests: i64,
+    unread_notifications: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,11 +261,12 @@ async fn get_stats(
         r#"
         SELECT
             (SELECT COUNT(*) FROM users) AS users,
-            (SELECT COUNT(*) FROM events WHERE status = 'published') AS published_events,
-            (SELECT COUNT(*) FROM bookings WHERE status <> 'cancelled') AS active_bookings,
-            (SELECT COUNT(*) FROM tickets WHERE status = 'checked_in') AS checked_in_tickets,
-            (SELECT COUNT(*) FROM notifications WHERE push_status = 'pending') AS pending_notifications,
-            (SELECT COUNT(*) FROM notifications WHERE push_status = 'failed') AS failed_notifications
+            (SELECT COUNT(*) FROM organizers) AS organizers,
+            (SELECT COUNT(*) FROM events WHERE status IN ('published', 'postponed')) AS published_events,
+            (SELECT COUNT(*) FROM tickets WHERE status = 'registered') AS active_tickets,
+            (SELECT COUNT(*) FROM tickets WHERE status = 'attended') AS attended_tickets,
+            (SELECT COUNT(*) FROM event_interests) AS interests,
+            (SELECT COUNT(*) FROM notifications WHERE is_read = FALSE) AS unread_notifications
         "#,
     )
     .fetch_one(&state.db)

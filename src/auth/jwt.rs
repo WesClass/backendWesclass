@@ -74,12 +74,14 @@ mod tests {
     fn test_user() -> User {
         User {
             id: Uuid::new_v4(),
-            firebase_uid: None,
+            firebase_uid: "test-uid".to_string(),
             email: "user@example.com".to_string(),
-            display_name: "Test User".to_string(),
+            name: "Test User".to_string(),
             photo_url: None,
-            role: UserRole::User,
+            role: UserRole::Attendee,
+            organizer_id: None,
             is_active: true,
+            last_login_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -94,7 +96,7 @@ mod tests {
 
         let claims = service.decode(&token).unwrap();
         assert_eq!(claims.sub, user.id);
-        assert_eq!(claims.role, UserRole::User);
+        assert_eq!(claims.role, UserRole::Attendee);
         assert_eq!(claims.iss, ISSUER);
     }
 

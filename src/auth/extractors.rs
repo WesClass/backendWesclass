@@ -20,8 +20,15 @@ impl CurrentUser {
         matches!(self.0.role, UserRole::Organizer | UserRole::Admin)
     }
 
-    pub fn is_handler(&self) -> bool {
-        matches!(self.0.role, UserRole::Handler | UserRole::Admin)
+    pub fn is_ticketing(&self) -> bool {
+        matches!(
+            self.0.role,
+            UserRole::Ticketing | UserRole::Organizer | UserRole::Admin
+        )
+    }
+
+    pub fn organizer_id(&self) -> Option<uuid::Uuid> {
+        self.0.organizer_id
     }
 
     pub fn require_any(&self, roles: &[UserRole]) -> ApiResult<()> {

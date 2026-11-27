@@ -2,15 +2,20 @@ use axum::Json;
 use axum::extract::State;
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::error::{ApiResult, AppError};
 use crate::extract::ApiJson;
 use crate::models::{User, UserRole};
 use crate::state::AppState;
 
+const DEV_ORGANIZER_NAME: &str = "WesClass Dev Organizer";
+
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/auth/firebase", post(exchange_firebase))
+        .route("/auth/sync", post(exchange_firebase))
         .route("/auth/dev", post(dev_login))
 }
 
@@ -22,8 +27,10 @@ struct FirebaseLoginRequest {
 #[derive(Debug, Deserialize)]
 struct DevLoginRequest {
     email: String,
-    display_name: Option<String>,
+    #[serde(alias = "display_name")]
+    name: Option<String>,
     role: Option<UserRole>,
+    organizer_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,34 +47,94 @@ async fn exchange_firebase(
 ) -> ApiResult<Json<LoginResponse>> {
     let identity = state.firebase.verify(request.id_token.trim()).await?;
 
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        INSERT INTO users (firebase_uid, email, display_name, photo_url, role)
-        VALUES (
-            $1, $2, $3, $4,
-            CASE WHEN $2 = ANY($5::text[]) THEN 'admin'::user_role ELSE 'user'::user_role END
+    let user = if let Some(existing) =
+        sqlx::query_as::<_, User>("SELECT * FROM users WHERE firebase_uid = $1")
+            .bind(&identity.uid)
+            .fetch_optional(&state.db)
+            .await?
+    {
+        sqlx::query_as::<_, User>(
+            r#"
+            UPDATE users
+            SET email = $2,
+                name = $3,
+                photo_url = COALESCE($4, photo_url),
+                last_login_at = now(),
+                is_active = TRUE,
+                role = CASE
+                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN 'admin'
+                    ELSE role
+                END,
+                organizer_id = CASE
+                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN NULL
+                    ELSE organizer_id
+                END,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING *
+            "#,
         )
-        ON CONFLICT (email) DO UPDATE SET
-            firebase_uid = COALESCE(users.firebase_uid, EXCLUDED.firebase_uid),
-            display_name = EXCLUDED.display_name,
-            photo_url = COALESCE(EXCLUDED.photo_url, users.photo_url),
-            role = CASE
-                WHEN users.role = 'user' AND users.email = ANY($5::text[])
-                    THEN 'admin'::user_role
-                ELSE users.role
-            END,
-            is_active = TRUE,
-            updated_at = now()
-        RETURNING *
-        "#,
-    )
-    .bind(&identity.uid)
-    .bind(&identity.email)
-    .bind(&identity.display_name)
-    .bind(&identity.photo_url)
-    .bind(&state.config.admin_emails)
-    .fetch_one(&state.db)
-    .await?;
+        .bind(existing.id)
+        .bind(&identity.email)
+        .bind(&identity.display_name)
+        .bind(&identity.photo_url)
+        .bind(&state.config.admin_emails)
+        .fetch_one(&state.db)
+        .await?
+    } else if let Some(existing) = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
+        .bind(&identity.email)
+        .fetch_optional(&state.db)
+        .await?
+    {
+        // Demo/seed rows may have placeholder firebase_uids. Adopt the real UID on first login.
+        sqlx::query_as::<_, User>(
+            r#"
+            UPDATE users
+            SET firebase_uid = $2,
+                name = $3,
+                photo_url = COALESCE($4, photo_url),
+                last_login_at = now(),
+                is_active = TRUE,
+                role = CASE
+                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN 'admin'
+                    ELSE role
+                END,
+                organizer_id = CASE
+                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN NULL
+                    ELSE organizer_id
+                END,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(existing.id)
+        .bind(&identity.uid)
+        .bind(&identity.display_name)
+        .bind(&identity.photo_url)
+        .bind(&state.config.admin_emails)
+        .fetch_one(&state.db)
+        .await?
+    } else {
+        sqlx::query_as::<_, User>(
+            r#"
+            INSERT INTO users (firebase_uid, email, name, photo_url, role, last_login_at)
+            VALUES (
+                $1, $2, $3, $4,
+                CASE WHEN $2 = ANY($5::text[]) THEN 'admin' ELSE 'attendee' END,
+                now()
+            )
+            RETURNING *
+            "#,
+        )
+        .bind(&identity.uid)
+        .bind(&identity.email)
+        .bind(&identity.display_name)
+        .bind(&identity.photo_url)
+        .bind(&state.config.admin_emails)
+        .fetch_one(&state.db)
+        .await?
+    };
 
     login_response(&state, user)
 }
@@ -84,16 +151,15 @@ async fn dev_login(
     if !email.contains('@') || email.len() > 320 {
         return Err(AppError::validation("A valid email is required"));
     }
-
-    let role = request.role.unwrap_or(UserRole::User);
+    let role = request.role.unwrap_or(UserRole::Attendee);
     if role == UserRole::Admin && !state.config.admin_emails.contains(&email) {
         return Err(AppError::forbidden(
             "Admin role is restricted to configured ADMIN_EMAILS",
         ));
     }
 
-    let display_name = request
-        .display_name
+    let name = request
+        .name
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -102,34 +168,101 @@ async fn dev_login(
             email
                 .split('@')
                 .next()
-                .unwrap_or("WesClass User")
+                .unwrap_or("SeoRoute User")
                 .to_string()
         });
-    if display_name.chars().count() > 120 {
-        return Err(AppError::validation(
-            "display_name must be at most 120 characters",
-        ));
+    if name.chars().count() > 120 {
+        return Err(AppError::validation("name must be at most 120 characters"));
     }
 
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        INSERT INTO users (email, display_name, role)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (email) DO UPDATE SET
-            display_name = EXCLUDED.display_name,
-            role = EXCLUDED.role,
-            is_active = TRUE,
-            updated_at = now()
-        RETURNING *
-        "#,
-    )
-    .bind(&email)
-    .bind(&display_name)
-    .bind(role)
-    .fetch_one(&state.db)
-    .await?;
+    let existing = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await?;
+
+    let organizer_id = if matches!(role, UserRole::Organizer | UserRole::Ticketing) {
+        match request.organizer_id {
+            Some(organizer_id) => {
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizers WHERE id = $1)")
+                        .bind(organizer_id)
+                        .fetch_one(&state.db)
+                        .await?;
+                if !exists {
+                    return Err(AppError::not_found("Organizer not found"));
+                }
+                Some(organizer_id)
+            }
+            None => match existing.as_ref().and_then(|user| user.organizer_id) {
+                Some(organizer_id) => Some(organizer_id),
+                None => Some(ensure_dev_organizer(&state).await?),
+            },
+        }
+    } else {
+        None
+    };
+
+    let user = match existing {
+        Some(existing) => {
+            sqlx::query_as::<_, User>(
+                r#"
+            UPDATE users
+            SET name = $2,
+                role = $3,
+                organizer_id = $4,
+                last_login_at = now(),
+                is_active = TRUE,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING *
+            "#,
+            )
+            .bind(existing.id)
+            .bind(&name)
+            .bind(role)
+            .bind(organizer_id)
+            .fetch_one(&state.db)
+            .await?
+        }
+        None => {
+            sqlx::query_as::<_, User>(
+                r#"
+            INSERT INTO users (firebase_uid, email, name, role, organizer_id, last_login_at)
+            VALUES ($1, $2, $3, $4, $5, now())
+            RETURNING *
+            "#,
+            )
+            .bind(dev_uid(&email))
+            .bind(&email)
+            .bind(&name)
+            .bind(role)
+            .bind(organizer_id)
+            .fetch_one(&state.db)
+            .await?
+        }
+    };
 
     login_response(&state, user)
+}
+
+async fn ensure_dev_organizer(state: &AppState) -> ApiResult<Uuid> {
+    sqlx::query_scalar(
+        r#"
+        INSERT INTO organizers (name, is_system)
+        VALUES ($1, FALSE)
+        ON CONFLICT (name) DO UPDATE SET updated_at = now()
+        RETURNING id
+        "#,
+    )
+    .bind(DEV_ORGANIZER_NAME)
+    .fetch_one(&state.db)
+    .await
+    .map_err(Into::into)
+}
+
+fn dev_uid(email: &str) -> String {
+    let digest = Sha256::digest(email.as_bytes());
+    format!("dev-{}", hex::encode(&digest[..16]))
 }
 
 fn login_response(state: &AppState, user: User) -> ApiResult<Json<LoginResponse>> {

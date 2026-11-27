@@ -1,40 +1,49 @@
-# WesClass Backend API Contract
+# SeoRoute Backend API Contract
 
 Base URL (local): `http://localhost:8080`
 Versioned prefix: `/api/v1`
 
-All request and response bodies are JSON. Timestamps are ISO-8601 / RFC 3339 in UTC.
-Event display should convert to `Asia/Seoul` (UTC+9, no daylight saving).
+All bodies are JSON. Timestamps are RFC 3339 UTC; the client should display them in
+`Asia/Seoul` (UTC+9, no daylight saving). The database schema is SeoRouteDB; API field names follow it
+(`start_time`, `end_time`, `access_type`, `ticket_secret`, etc.).
 
 ---
 
 ## Authentication
 
-Two login paths are supported:
+### Firebase / Google login
 
-1. **Firebase (production / Android Google login)** — the Android client obtains a Firebase ID token,
-   then exchanges it:
+```http
+POST /api/v1/auth/sync
+Content-Type: application/json
 
-   ```http
-   POST /api/v1/auth/firebase
-   Content-Type: application/json
+{ "id_token": "<firebase-id-token>" }
+```
 
-   { "id_token": "<firebase-id-token>" }
-   ```
+`/api/v1/auth/firebase` is an alias. The backend verifies the token against Google's JWKS and upserts the
+user by `firebase_uid` (or adopts the UID for a seeded email on first real login).
 
-2. **Dev login (QA only)** — requires `DEV_AUTH_ENABLED=true`:
+### Dev login (QA only, `DEV_AUTH_ENABLED=true`)
 
-   ```http
-   POST /api/v1/auth/dev
-   Content-Type: application/json
+```http
+POST /api/v1/auth/dev
+Content-Type: application/json
 
-   { "email": "organizer@wesclass.dev", "display_name": "Demo Organizer", "role": "organizer" }
-   ```
+{
+  "email": "organizer@hanganglive.example",
+  "name": "Hangang Live EO",
+  "role": "organizer",
+  "organizer_id": null
+}
+```
 
-   `role` is one of `user`, `organizer`, `handler`, `admin`. Admin is only allowed for emails listed
-   in `ADMIN_EMAILS`.
+- `role`: `attendee`, `organizer`, `ticketing`, `admin`.
+- `organizer` / `ticketing` require an organizer. If `organizer_id` is omitted, the backend keeps the
+  user's existing organizer or creates the shared **WesClass Dev Organizer**.
+- `admin` is only allowed for emails in `ADMIN_EMAILS`.
+- `display_name` is accepted as an alias for `name`.
 
-Both return:
+### Session response
 
 ```json
 {
@@ -42,43 +51,37 @@ Both return:
   "token_type": "Bearer",
   "expires_in": 86400,
   "user": {
-    "id": "8d1d206c-87ae-40b1-bedd-b8f16c84edb7",
-    "email": "organizer@wesclass.dev",
-    "display_name": "Demo Organizer",
+    "id": "...",
+    "email": "organizer@hanganglive.example",
+    "name": "Hangang Live EO",
     "photo_url": null,
     "role": "organizer",
+    "organizer_id": "00000000-0000-0000-0000-000000000002",
     "is_active": true,
-    "created_at": "2026-11-07T11:20:55.249094Z",
-    "updated_at": "2026-11-07T11:20:55.249094Z"
+    "last_login_at": "2026-11-28T06:00:00Z",
+    "created_at": "...",
+    "updated_at": "..."
   }
 }
 ```
 
-Send the JWT on every authenticated request:
-
-```http
-Authorization: Bearer <access_token>
-```
-
-JWTs are HS256, 24 h by default. Roles are re-read from PostgreSQL on every request, so role changes
-and account deactivation take effect immediately.
+Send `Authorization: Bearer <access_token>` on authenticated requests. Roles are re-read from PostgreSQL
+on every request.
 
 ### Error envelope
-
-Every handled error uses the same shape:
 
 ```json
 {
   "error": {
     "code": "conflict",
-    "message": "This event is sold out",
+    "message": "This event is sold out or not bookable",
     "details": {}
   }
 }
 ```
 
-`details` is optional. Stable `code` values include: `bad_request`, `validation_error`, `unauthorized`,
-`forbidden`, `not_found`, `conflict`, `internal_error`, `service_unavailable`.
+Codes: `bad_request`, `validation_error`, `unauthorized`, `forbidden`, `not_found`, `conflict`,
+`internal_error`, `service_unavailable`. `details` is optional.
 
 ---
 
@@ -86,28 +89,59 @@ Every handled error uses the same shape:
 
 | Type | Values |
 | --- | --- |
-| `role` | `user`, `organizer`, `handler`, `admin` |
-| `event_status` | `draft`, `published`, `cancelled`, `completed` |
-| `booking_status` | `confirmed`, `cancelled`, `checked_in` |
-| `ticket_status` | `active`, `checked_in`, `cancelled`, `revoked` |
-| `scan_result` | `accepted`, `duplicate`, `rejected`, `invalid` |
-| `notification.kind` | `booking_confirmed`, `booking_cancelled`, `event_cancelled`, `event_updated`, `weather_alert`, `system` |
-| `weather.risk` | `low`, `moderate`, `high`, `unknown` |
+| `role` | `attendee`, `organizer`, `ticketing`, `admin` |
+| `source` | `manual`, `seoul_api` |
+| `access_type` | `free_open`, `free_booking`, `paid` |
+| `event.status` | `published`, `postponed`, `cancelled`, `ended` |
+| `ticket.status` | `registered`, `attended`, `cancelled` |
+| `scan.result` | `accepted`, `duplicate`, `already_used`, `invalid`, `expired` |
+| `payment.method` | `simulated_card`, `simulated_kakaopay`, `simulated_naverpay` |
+| `payment.status` | `pending`, `success`, `failed`, `refunded` |
+| `notification.type` | `event_cancelled`, `event_updated`, `weather_alert`, `booking_confirmed`, `general` |
+
+Event and ticket status names in JSON are lowercase snake_case.
 
 ---
 
-## Pagination
-
-List endpoints accept `page` (default `1`) and `per_page` (default `20`, max `100`) and return:
+## Event shape
 
 ```json
 {
-  "data": [],
-  "meta": { "page": 1, "per_page": 20, "total": 42, "total_pages": 3 }
+  "id": "20000000-0000-0000-0000-000000000002",
+  "organizer_id": "00000000-0000-0000-0000-000000000002",
+  "created_by": "10000000-0000-0000-0000-000000000002",
+  "source": "manual",
+  "external_id": null,
+  "title": "Banpo Bridge Rainbow Fountain Night Run",
+  "description": "Free 5K fun run. Booking required, limited slots.",
+  "category": "Sports",
+  "start_time": "2026-12-03T10:00:00Z",
+  "end_time": "2026-12-03T12:00:00Z",
+  "venue_name": "Banpo Hangang Park",
+  "district": "Seocho-gu",
+  "latitude": 37.511,
+  "longitude": 126.996,
+  "is_outdoor": true,
+  "access_type": "free_booking",
+  "price": 0,
+  "capacity": 100,
+  "remaining_capacity": 99,
+  "poster_url": null,
+  "homepage_url": null,
+  "status": "published",
+  "rain_risk": false,
+  "rain_probability": 10,
+  "precipitation_mm": null,
+  "weather_checked_at": null,
+  "created_at": "...",
+  "updated_at": "...",
+  "organizer_name": "Hangang Live Productions",
+  "interested_count": 0
 }
 ```
 
-Notification and gate-list endpoints use their own compact shapes, documented below.
+`free_open` events always have `capacity: null`, `remaining_capacity: null`, `price: 0`.
+`free_booking` requires `capacity > 0` and `price = 0`. `paid` requires `capacity > 0` and `price > 0`.
 
 ---
 
@@ -115,94 +149,181 @@ Notification and gate-list endpoints use their own compact shapes, documented be
 
 ### `GET /api/v1/events`
 
-Query parameters:
+| Parameter | Notes |
+| --- | --- |
+| `q` | Matches title, venue, district, description |
+| `district` | Exact match |
+| `category` | Exact match |
+| `access_type` | `free_open`, `free_booking`, `paid` |
+| `is_outdoor` | `true` / `false` |
+| `from`, `to` | Date or RFC 3339; `YYYY-MM-DD` means KST start/end of day |
+| `sort` | `soonest` (default), `popular` (interest count), `newest` |
+| `page`, `per_page` | Default 1 / 20, max 100 |
 
-| Parameter | Type | Notes |
-| --- | --- | --- |
-| `q` | string | Matches title, venue, address, description (case-insensitive) |
-| `district` | string | Exact match, e.g. `Jung-gu` |
-| `category` | string | Exact match, e.g. `Music` |
-| `is_free` | boolean | `true` / `false` |
-| `from` | date / RFC 3339 | Overlap start, interpreted as KST start-of-day for `YYYY-MM-DD` |
-| `to` | date / RFC 3339 | Event start must be before this, KST end-of-day for dates |
-| `sort` | string | `soonest` (default), `popular`, `newest` |
-| `page`, `per_page` | int | Pagination |
-
-Only `published` events that have not ended are returned. Each event includes `booked_count`,
-`weather_risk`, and computed `remaining_capacity`.
-
-```bash
-curl 'http://localhost:8080/api/v1/events?district=Jung-gu&is_free=true&sort=popular'
-```
+Only `published`/`postponed` events whose `end_time` has not passed are returned. Response is
+`{ "data": [Event], "meta": { "page", "per_page", "total", "total_pages" } }`.
 
 ### `GET /api/v1/events/{id}`
 
-Returns an `EventResponse`. Non-draft events are visible, including cancelled/completed events so the
-client can show status and cancellation reasons. Drafts return `404`.
-
-```json
-{
-  "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
-  "organizer_id": "11111111-1111-4111-8111-111111111111",
-  "title": "Seoul Jazz Night",
-  "description": "...",
-  "category": "Music",
-  "venue_name": "Seoul Plaza",
-  "address": "Seoul Plaza, Jung-gu, Seoul",
-  "district": "Jung-gu",
-  "latitude": 37.5663,
-  "longitude": 126.9779,
-  "starts_at": "2026-11-09T10:00:00Z",
-  "ends_at": "2026-11-09T12:30:00Z",
-  "is_free": true,
-  "price_krw": 0,
-  "capacity": 200,
-  "image_url": "https://...",
-  "source_url": null,
-  "status": "published",
-  "cancellation_reason": null,
-  "created_at": "2026-11-07T11:20:30Z",
-  "updated_at": "2026-11-07T11:20:30Z",
-  "booked_count": 12,
-  "weather_risk": "low",
-  "remaining_capacity": 188,
-  "organizer": {
-    "id": "11111111-1111-4111-8111-111111111111",
-    "display_name": "WesClass Events",
-    "organization_name": "WesClass Events",
-    "verified": true
-  },
-  "weather": {
-    "id": "...",
-    "event_id": "...",
-    "fetched_at": "...",
-    "forecast_for": "2026-11-09T10:00:00Z",
-    "temperature_c": 14.0,
-    "apparent_temperature_c": 13.0,
-    "precipitation_probability": 20,
-    "precipitation_mm": 0.0,
-    "weather_code": 1,
-    "wind_speed_kmh": 7.0,
-    "risk": "low",
-    "summary": "Clear skies expected...",
-    "hourly": []
-  }
-}
-```
-
-`organizer` and `weather` are omitted when unavailable.
+Returns one event (including cancelled/ended events, so ticket history still works).
 
 ### `GET /api/v1/events/{id}/weather`
 
 ```json
-{ "event_id": "...", "weather": { "...": "..." } }
+{
+  "event_id": "...",
+  "is_outdoor": true,
+  "rain_risk": false,
+  "rain_probability": 10,
+  "precipitation_mm": null,
+  "weather_checked_at": "..."
+}
 ```
-
-Returns `404` if no forecast has been fetched yet.
 
 ### `GET /api/v1/meta/filters`
 
-Returns distinct filter values for the discovery UI.
+`{ "districts": [], "categories": [], "access_types": [], "sorts": [] }`
+
+---
+
+## Interests (`free_open` only)
+
+### `POST /api/v1/events/{id}/interest`
+
+Auth required. Idempotent.
+
+```json
+{ "event_id": "...", "interested": true, "interested_count": 3 }
+```
+
+Returns `409` for non-`free_open` or non-published events.
+
+### `DELETE /api/v1/events/{id}/interest`
+
+Returns `204`. Idempotent.
+
+---
+
+## Booking and tickets
+
+### `POST /api/v1/events/{id}/book`
+
+Alias: `POST /api/v1/events/{id}/bookings`.
+
+`free_booking`:
+
+```json
+{}
+```
+
+`paid`:
+
+```json
+{ "payment_method": "simulated_card" }
+```
+
+`payment_method` is optional and defaults to `simulated_card`. Only simulated methods are supported.
+
+Rules:
+
+- `free_open` returns `409`; use interest instead.
+- Event must be `published` and not ended.
+- Quota is reserved atomically; sold out returns `409`.
+- One active ticket per user/event; duplicate returns `409`.
+- Paid bookings create a `payments` row with `status: "success"`.
+
+`201 Created` returns a `TicketView`:
+
+```json
+{
+  "id": "<ticket-id>",
+  "event_id": "...",
+  "user_id": "...",
+  "status": "registered",
+  "booked_at": "...",
+  "scanned_at": null,
+  "scanned_by": null,
+  "cancelled_at": null,
+  "updated_at": "...",
+  "event": { "...EventBrief..." },
+  "payment": {
+    "id": "...",
+    "ticket_id": "...",
+    "user_id": "...",
+    "amount": 25000,
+    "method": "simulated_card",
+    "status": "success",
+    "paid_at": "...",
+    "created_at": "...",
+    "updated_at": "..."
+  }
+}
+```
+
+`ticket_secret` is never included in booking/list responses.
+
+### `DELETE /api/v1/tickets/{id}`
+
+Alias: `DELETE /api/v1/me/bookings/{id}`.
+
+Cancels a `registered` ticket, increments `remaining_capacity`, refunds a successful simulated payment,
+and writes a `general` notification. Returns `204`.
+
+### `GET /api/v1/me/tickets?page=1&per_page=20`
+
+Paginated `TicketView`s for the current user, newest booking first. Includes cancelled/attended history.
+
+### `GET /api/v1/me/dashboard`
+
+```json
+{
+  "active_tickets": [TicketView],
+  "interests": [Event],
+  "history": [TicketView]
+}
+```
+
+### `GET /api/v1/me/interests`
+
+Returns the interested events for the current user.
+
+### `GET /api/v1/me/tickets/{id}/qr`
+
+Only the ticket owner. Ticket must be `registered`; event must be published/postponed and not ended.
+
+```json
+{
+  "ticket_id": "...",
+  "ticket_secret": "32-byte-hex",
+  "algorithm": "HMAC-SHA256",
+  "period_secs": 15,
+  "counter": 119721537,
+  "token": "<ticket-id>:<64-hex-hmac>",
+  "expires_at": "2026-11-28T06:00:15Z",
+  "event": { "...EventBrief..." }
+}
+```
+
+---
+
+## Dynamic QR protocol (Android)
+
+```
+counter = floor(unix_time_seconds / period_secs)      // 15 by default
+hmac    = HMAC-SHA256(key = UTF8(ticket_secret), message = ASCII(decimal(counter)))
+token   = "<ticket_id>:<lowercase hex hmac>"
+```
+
+The HMAC key is the **64-character hex string exactly as returned** by the API (not the 32 decoded
+bytes). The message is the decimal counter as ASCII, with no padding. Always emit lowercase hex.
+
+- The attendee app regenerates the token every period; the backend's QR response includes the secret and a
+  current token.
+- The gate accepts the current window and one adjacent window (±1) for clock skew.
+- The server verifies the HMAC against the scan timestamp when syncing; a stale but authentic code is
+  reported as `expired`, a forged code/ticket mismatch as `invalid`.
+- The secret is a bearer credential for that ticket. Store it with Android
+  `EncryptedSharedPreferences`, never log it, and never include it in UI.
 
 ---
 
@@ -212,34 +333,36 @@ Returns distinct filter values for the discovery UI.
 
 ```json
 {
-  "user": { "...": "..." },
-  "organizer_profile": { "...": "..." },
-  "unread_notifications": 3
+  "user": { "...User..." },
+  "organizer": { "...Organizer or null..." },
+  "unread_notifications": 2
 }
 ```
-
-`organizer_profile` is `null` for non-organizers.
 
 ### `PATCH /api/v1/me`
 
 ```json
-{ "display_name": "New Name", "photo_url": "https://..." }
+{ "name": "New Name", "photo_url": "https://..." }
 ```
 
-Both fields are optional. Send `photo_url: ""` to clear the photo.
+Fields optional. Send `photo_url: ""` to clear it. `display_name` is accepted as an alias for `name`.
 
-### `POST /api/v1/me/push-token`
+### `POST /api/v1/me/device-tokens`
+
+Alias: `POST /api/v1/me/push-token`.
 
 ```json
-{ "token": "<fcm-registration-token>", "platform": "android" }
+{ "fcm_token": "<registration-token>", "platform": "android" }
 ```
 
-Upserts and reactivates the token. Response includes token metadata (the raw token is not echoed).
+Upserts by FCM token. Response is metadata `{id, platform, created_at, updated_at}`.
 
-### `DELETE /api/v1/me/push-token`
+### `DELETE /api/v1/me/device-tokens`
+
+Alias: `DELETE /api/v1/me/push-token`.
 
 ```json
-{ "token": "<fcm-registration-token>" }
+{ "fcm_token": "<registration-token>" }
 ```
 
 Returns `204`.
@@ -253,12 +376,11 @@ Returns `204`.
       "id": "...",
       "user_id": "...",
       "event_id": "...",
-      "kind": "event_cancelled",
-      "title": "Event cancelled: Seoul Jazz Night",
+      "type": "event_cancelled",
+      "title": "Event cancelled: ...",
       "body": "...",
-      "data": { "reason": "Weather emergency" },
-      "read_at": null,
-      "created_at": "2026-11-07T11:21:30Z"
+      "is_read": false,
+      "created_at": "..."
     }
   ],
   "unread": 1
@@ -267,118 +389,27 @@ Returns `204`.
 
 ### `POST /api/v1/me/notifications/{id}/read`
 
-Returns `204`. Idempotent.
-
----
-
-## Booking and tickets
-
-### `POST /api/v1/events/{id}/bookings`
-
-Free event:
-
-```json
-{}
-```
-
-Paid event (simulated payment only; real gateways are out of scope):
-
-```json
-{ "payment_method": "simulated" }
-```
-
-Rules:
-
-- Event must be `published` and not started.
-- Capacity is enforced under a row lock; sold-out returns `409 conflict`.
-- One active booking per user/event; duplicate returns `409`.
-- A paid event (`price_krw > 0`) requires `"simulated"` and records
-  `payment_status: "simulated_paid"` with a `SIM-<uuid>` reference.
-- Creates the booking, the ticket, and a `booking_confirmed` notification atomically.
-
-`201 Created`:
-
-```json
-{
-  "id": "<booking-id>",
-  "event_id": "...",
-  "user_id": "...",
-  "status": "confirmed",
-  "payment_status": "not_required",
-  "payment_ref": null,
-  "booked_at": "...",
-  "cancelled_at": null,
-  "created_at": "...",
-  "updated_at": "...",
-  "event": { "...EventBrief..." },
-  "ticket": {
-    "id": "<ticket-id>",
-    "booking_id": "...",
-    "event_id": "...",
-    "user_id": "...",
-    "status": "active",
-    "checked_in_at": null,
-    "checked_in_by": null,
-    "created_at": "...",
-    "updated_at": "..."
-  }
-}
-```
-
-### `GET /api/v1/me/bookings?page=1&per_page=20`
-
-Paginated `BookingView`s (same shape as above), newest first, including cancelled bookings.
-
-### `DELETE /api/v1/me/bookings/{id}`
-
-Cancels while the event has not started. Cancels the ticket, frees capacity, and queues a
-`booking_cancelled` notification. Returns `204`.
-
-### `GET /api/v1/me/tickets?page=1&per_page=20`
-
-Paginated `TicketView`s:
-
-```json
-{
-  "id": "<ticket-id>",
-  "...": "ticket fields",
-  "event": { "...EventBrief..." }
-}
-```
-
-### `GET /api/v1/me/tickets/{id}/qr?ttl=120`
-
-Only the ticket owner, with an active ticket + confirmed booking + active event, can fetch this.
-`ttl` is optional and clamped to `30..300` seconds (default `120`).
-
-```json
-{
-  "token": "eyJ2IjoxLCJ0aWQiOi...",
-  "expires_at": "2026-11-09T10:02:00Z",
-  "ttl_secs": 120,
-  "algorithm": "Ed25519",
-  "key_id": "9f2c...",
-  "public_key": "K3f...",
-  "event": { "...EventBrief..." }
-}
-```
-
-The Android app should refresh the QR shortly before it expires. The token is bound to the ticket and
-event; it is not a login credential.
+Marks read; returns `204`. Idempotent.
 
 ---
 
 ## Organizer endpoints
 
-Organizer endpoints require role `organizer` (admins are also allowed).
+An organizer account must belong to an `organizers` row. Organizers may only manage events whose
+`organizer_id` matches their own; admins can manage all.
+
+### `GET /api/v1/organizer/profile`
+
+Returns the organizer row.
 
 ### `PUT /api/v1/organizer/profile`
 
 ```json
 {
-  "organization_name": "WesClass Events",
-  "contact_email": "hello@example.com",
-  "description": "Independent event organizer"
+  "name": "Hangang Live Productions",
+  "certification_number": "123-45-67890",
+  "support_email": "support@example.com",
+  "support_phone": "02-1234-5678"
 }
 ```
 
@@ -386,52 +417,54 @@ Organizer endpoints require role `organizer` (admins are also allowed).
 
 ```json
 {
-  "title": "Seoul Jazz Night",
-  "description": "Open-air jazz at Seoul Plaza",
-  "category": "Music",
-  "venue_name": "Seoul Plaza",
-  "address": "Seoul Plaza, Jung-gu, Seoul",
-  "district": "Jung-gu",
-  "latitude": 37.5663,
-  "longitude": 126.9779,
-  "starts_at": "2026-11-09T10:00:00Z",
-  "ends_at": "2026-11-09T12:30:00Z",
-  "is_free": true,
-  "price_krw": 0,
-  "capacity": 200,
-  "image_url": "https://...",
-  "source_url": "https://..."
+  "title": "Hangang Moonlight Market",
+  "description": "Night market with food trucks",
+  "category": "Festival",
+  "start_time": "2026-12-01T09:00:00Z",
+  "end_time": "2026-12-01T13:00:00Z",
+  "venue_name": "Yeouido Hangang Park",
+  "district": "Yeongdeungpo-gu",
+  "latitude": 37.5284,
+  "longitude": 126.9327,
+  "is_outdoor": true,
+  "access_type": "free_booking",
+  "price": 0,
+  "capacity": 100,
+  "poster_url": null,
+  "homepage_url": null
 }
 ```
 
-Creates a `draft`. Rules:
+Rules:
 
-- `title`, `venue_name`, `address`, `starts_at` are required.
-- `starts_at` must be in the future; `ends_at` must be after it.
-- `latitude`/`longitude` must be supplied together and in range (needed for weather).
-- Free events must have `price_krw = 0`; paid events must have `price_krw > 0`.
-- `capacity`, when present, must be positive.
+- `title`, `category`, `venue_name`, `start_time`, `end_time`, `access_type` required.
+- `end_time >= start_time`; event must end in the future.
+- `free_open`: no capacity, `price = 0`.
+- `free_booking`: both `capacity > 0` and `price = 0`.
+- `paid`: both `capacity > 0` and `price > 0`.
+- `latitude`/`longitude` must be supplied together and in range.
+- New manual events are created `published`; `remaining_capacity` starts at `capacity` for ticketed events.
 
-Returns `201` with the event (draft). Weather is not fetched until the event is published.
+Returns `201` with the event.
 
 ### `GET /api/v1/organizer/events?status=published&page=1&per_page=20`
 
-Own events, including drafts. Filter by `status` when useful.
+Own events (admin: all events), newest start first.
 
 ### `GET /api/v1/organizer/events/{id}`
 
-Own event detail with capacity and weather.
+Own event detail.
 
 ### `PATCH /api/v1/organizer/events/{id}`
 
-Any subset of the creation fields. `ends_at` cannot be cleared. Published events can be edited before
-they start; time/venue/title changes queue `event_updated` notifications to attendees. Capacity cannot
-be reduced below the active booking count. Cancelled events cannot be edited.
+Any subset of the creation fields plus `status` (`published` or `postponed`).
 
-### `POST /api/v1/organizer/events/{id}/publish`
-
-Validates title/venue/start time and capacity, then marks the event `published`. Idempotent for
-already-published events. Returns the event.
+- `access_type` cannot change.
+- Capacity can be increased/reduced, but not below sold seats.
+- Price/status rules are revalidated.
+- Time/title/venue/address changes (or setting `postponed`) queue `event_updated` notifications for
+  ticket holders and interested users.
+- Cancelled/ended events cannot be edited. Use the cancel endpoint.
 
 ### `POST /api/v1/organizer/events/{id}/cancel`
 
@@ -441,267 +474,223 @@ already-published events. Returns the event.
 
 Atomically:
 
-1. Marks the event `cancelled` and stores the reason.
-2. Cancels all active bookings and tickets.
-3. Marks simulated payments as `simulated_refunded`.
-4. Queues one `event_cancelled` notification per attendee.
+1. Sets event status `cancelled`.
+2. Cancels `registered` tickets (attended history is preserved).
+3. Refunds successful simulated payments.
+4. Queues `event_cancelled` notifications for ticket holders and interested users.
 
-Cancelling twice is idempotent. Completed events return `409`.
+Idempotent. Ended events return `409`.
 
-### `GET /api/v1/organizer/events/{id}/attendees?status=confirmed&page=1&per_page=50`
+### `GET /api/v1/organizer/events/{id}/attendees?status=registered&page=1&per_page=50`
 
-Paginated attendee rows:
+Returns paginated ticket rows:
 
 ```json
 {
-  "booking_id": "...",
-  "booking_status": "confirmed",
-  "payment_status": "not_required",
-  "booked_at": "...",
-  "user_id": "...",
-  "display_name": "Demo Visitor",
-  "email": "user@example.com",
   "ticket_id": "...",
-  "ticket_status": "active",
-  "checked_in_at": null
+  "user_id": "...",
+  "name": "Kim Minji",
+  "email": "attendee1@example.com",
+  "status": "registered",
+  "booked_at": "...",
+  "scanned_at": null,
+  "amount": null,
+  "payment_status": null
 }
 ```
 
-`status` filters on booking status (`confirmed`, `cancelled`, `checked_in`).
+### `GET /api/v1/organizer/staff`
 
-### `POST /api/v1/organizer/events/{id}/handlers`
+Lists organizer and ticketing accounts belonging to the organizer.
+
+### `POST /api/v1/organizer/staff`
 
 ```json
-{ "email": "handler@example.com", "gate_id": "gate-A" }
+{ "email": "gate2@hanganglive.example" }
 ```
 
-The handler must already have the `handler` role. `gate_id` defaults to `gate-1`. Re-assigning the same
-handler/gate is idempotent. Returns `201` with the assignment.
+The user must already exist (signed in once) and must not belong to another organizer or be an admin.
+Sets their role to `ticketing` for this organizer. Returns `201`.
 
-### `DELETE /api/v1/organizer/events/{id}/handlers/{handler_id}`
+### `DELETE /api/v1/organizer/staff/{user_id}`
 
-Removes all gate assignments for that handler on the event. Returns `204`.
+Removes a ticketing staff member from the organizer (role back to `attendee`). Returns `204`.
 
 ---
 
-## Event-day gate endpoints
+## Ticketing / event-day gate endpoints
 
-Gate endpoints require role `handler` (admins are allowed). A handler must be assigned to an event by
-its organizer before scanning.
+Requires role `ticketing` or `organizer` belonging to the event's organizer, or admin.
 
-### `GET /api/v1/gate/events`
+### `GET /api/v1/ticketing/events`
 
-Events assigned to the current handler, with the handler's `gate_ids`.
+Upcoming/ongoing events for the caller's organizer. Admin sees all.
 
-```json
-[
-  {
-    "event": { "...EventBrief..." },
-    "gate_ids": ["gate-A"]
-  }
-]
-```
+### `GET /api/v1/ticketing/events/{id}/tickets`
 
-Admins see upcoming published events with `gate_ids: ["admin"]`.
-
-### `GET /api/v1/gate/events/{id}/config`
-
-Download this **while online** and cache it on the device:
+The offline manifest. Cache this while online:
 
 ```json
 {
   "event": { "...EventBrief..." },
-  "gate_ids": ["gate-A"],
-  "qr": {
-    "algorithm": "Ed25519",
-    "key_id": "9f2c8d...",
-    "public_key": "K3f...base64url-32-bytes...",
-    "ttl_secs": 120,
-    "clock_skew_secs": 60
-  },
-  "offline": {
-    "supported": true,
-    "max_batch_size": 200,
-    "guidance": "Cache this public key while online..."
-  },
-  "server_time": "2026-11-09T09:58:00Z"
+  "tickets": [
+    {
+      "id": "<ticket-id>",
+      "ticket_secret": "<32-byte-hex>",
+      "status": "registered",
+      "scanned_at": null
+    }
+  ]
 }
 ```
 
-The device must persist `public_key` (raw Ed25519, base64url without padding) and `key_id`.
+Only `registered` and `attended` tickets are included. Store the secrets in the scanner's encrypted
+Room DB; never display them.
 
-### QR token format (for the Android verifier)
-
-`token = base64url_no_pad(payload_json) + "." + base64url_no_pad(signature)`
-
-`payload_json`:
+### `GET /api/v1/ticketing/events/{id}/stats`
 
 ```json
 {
-  "v": 1,
-  "tid": "<ticket-uuid>",
-  "eid": "<event-uuid>",
-  "iat": 1794050400,
-  "exp": 1794050520,
-  "jti": "<unique-token-uuid>"
+  "event_id": "...",
+  "checked_in": 47,
+  "not_yet": 73,
+  "total": 120,
+  "server_time": "..."
 }
 ```
 
-Verification steps on the device (offline):
-
-1. Split on the single `.`.
-2. Base64url-decode both parts.
-3. Verify the Ed25519 signature over the exact payload bytes with `qr.public_key`.
-4. Check `v == 1`, `eid` matches the gate's event, `exp + 60 >= device_now`, and `iat - 60 <= device_now`.
-5. Show the ticket ID/result to the handler and store the raw token + `client_scan_id` locally.
-
-The device cannot know whether a ticket was cancelled after the key was cached. The backend resolves
-that during sync; accept that offline result may be overridden by the sync response.
-
-### `POST /api/v1/gate/events/{id}/check-in`
+### `POST /api/v1/ticketing/events/{id}/check-in`
 
 Online scan:
 
 ```json
-{ "qr_token": "<token>", "gate_id": "gate-A", "device_id": "pixel-7-gate-a" }
+{ "qr_token": "<ticket-id>:<hmac>", "device_id": "pixel-7-gate-a" }
 ```
 
-Returns `200` for every processed scan, including denials, so the UI can display the reason:
+Always returns `200` with the scan row, including denials:
 
 ```json
 {
   "id": "<scan-id>",
-  "client_scan_id": "online-...",
-  "ticket_id": "<ticket-id>",
+  "client_scan_id": "<server UUID>",
+  "ticket_id": "...",
   "event_id": "...",
-  "gate_id": "gate-A",
+  "scanner_user_id": "...",
   "device_id": "pixel-7-gate-a",
-  "scanned_at": "2026-11-09T10:00:01Z",
-  "synced_at": "2026-11-09T10:00:01Z",
   "result": "accepted",
-  "reason": null,
-  "offline": false
+  "scanned_at": "...",
+  "synced_at": "..."
 }
 ```
 
-`result`: `accepted`, `duplicate`, `rejected`, `invalid`.
+### `POST /api/v1/ticketing/events/{id}/scans`
 
-Check-in opens **12 hours before** `event.starts_at` and closes **12 hours after** `event.ends_at`
-(or 12 hours after a four-hour default window when `ends_at` is absent). Scans outside that window are
-recorded as `rejected` with reason `Outside the event check-in window`. The Android gate should use the
-same rule for offline decisions.
-
-### `POST /api/v1/gate/events/{id}/scans/sync`
-
-Batch offline scans, max **200** per request. The client generates a stable `client_scan_id` per scan and
-must reuse it when retrying.
+Offline batch sync, max **200** per request:
 
 ```json
 {
   "device_id": "pixel-7-gate-a",
   "scans": [
     {
-      "client_scan_id": "device-uuid-000123",
-      "qr_token": "<token>",
-      "scanned_at": "2026-11-09T10:00:01Z",
-      "gate_id": "gate-A"
+      "client_scan_id": "9b2f...-uuid",
+      "ticket_id": "<ticket-id>",
+      "qr_token": "<ticket-id>:<hmac>",
+      "scanned_at": "2026-12-01T09:01:02Z"
     }
   ]
 }
 ```
 
+- `client_scan_id` **must be a UUID** (matches `ticket_scans.client_scan_id`); reuse it when retrying.
+- `ticket_id` may be omitted if the token prefix contains it.
+- `qr_token` is required for accepted scans; the server verifies it with the stored ticket secret.
+- The server applies the **earliest scan wins** rule:
+  - first valid scan → `accepted`, ticket becomes `attended`;
+  - a later offline scan of an already-attended ticket → `duplicate`;
+  - an online check-in of an already-attended ticket → `already_used`;
+  - an earlier scan arriving late may update `scanned_at` and is recorded as `accepted`;
+  - cancelled tickets/unknown tickets/event mismatch → `invalid`;
+  - stale authentic code → `expired`.
+- `client_scan_id` is unique; replaying it returns the original row.
+- Timestamps more than 7 days old or more than 5 minutes in the future are replaced with server time.
+
 Response:
 
 ```json
-{
-  "synced": 1,
-  "results": [ { "...same ScanView shape..." } ]
-}
-```
-
-Idempotency and conflict rules:
-
-- `client_scan_id` is unique in PostgreSQL; replaying it returns the original result.
-- The same ticket scanned twice returns `duplicate`.
-- A token from a different event, an unknown ticket, a cancelled booking, or an inactive event returns
-  `rejected`.
-- A bad signature, malformed token, or expired token returns `invalid`.
-- The token is verified against `scanned_at`, not sync time, so delayed offline syncs are supported.
-  Timestamps more than 7 days old or more than 5 minutes in the future are replaced with server time.
-- Scans are applied in one transaction; a database failure rolls back the batch and the client can retry
-  the same `client_scan_id`s safely.
-
-### `GET /api/v1/gate/events/{id}/stats`
-
-```json
-{
-  "event_id": "...",
-  "gate_ids": ["gate-A"],
-  "total_attendees": 120,
-  "checked_in": 47,
-  "remaining": 73,
-  "scans_last_hour": 52,
-  "server_time": "..."
-}
+{ "synced": 1, "results": [ { "...scan row..." } ] }
 ```
 
 ---
 
 ## Admin endpoints
 
-Require role `admin`. Admin accounts are assigned by `ADMIN_EMAILS` on login or by another admin.
+Requires `admin`.
 
 ### `PATCH /api/v1/admin/users/{id}/role`
 
 ```json
-{ "role": "handler" }
+{ "role": "ticketing", "organizer_id": "00000000-0000-0000-0000-000000000002" }
 ```
 
-Promotes/demotes a user. Admins cannot remove their own admin role. Promoting to `organizer` creates a
-default organizer profile if missing.
+`organizer_id` is required for `organizer`/`ticketing` unless the target already belongs to an organizer;
+it must be null/omitted for `attendee`/`admin`. Admins cannot remove their own admin role.
+
+### `GET /api/v1/admin/users?role=ticketing&organizer_id=...`
+
+Latest 200 users, optional filters.
+
+### `GET /api/v1/admin/organizers`
+
+All organizers.
+
+### `POST /api/v1/admin/organizers`
+
+```json
+{
+  "name": "Hangang Live Productions",
+  "certification_number": "123-45-67890",
+  "support_email": "support@example.com",
+  "support_phone": "02-1234-5678"
+}
+```
+
+Creates an organizer; the name must be unique. Returns `201`. Use this before assigning an
+`organizer`/`ticketing` user through `PATCH /admin/users/{id}/role`.
 
 ### `POST /api/v1/admin/sync/seoul`
 
-Starts an asynchronous Seoul Open Data Plaza import. `202 Accepted`:
-
-```json
-{ "status": "started", "source": "seoul_open_data" }
-```
-
-Requires `SEOUL_OPEN_API_KEY`. If a sync is already running (cluster-wide advisory lock), the run is
-skipped and the existing run continues.
+Starts an asynchronous Seoul Open Data Plaza import; `202 Accepted`. Requires
+`SEOUL_OPEN_API_KEY`. A cluster-wide advisory lock prevents concurrent imports.
 
 ### `POST /api/v1/admin/sync/weather`
 
-Starts an asynchronous Open-Meteo refresh for events starting within 72 hours. `202 Accepted`.
+Starts an asynchronous Open-Meteo refresh for outdoor events in the next 48 hours; `202 Accepted`.
 
 ### `GET /api/v1/admin/sync-runs`
 
-Latest 50 ingestion runs, including counts and errors.
+Latest 50 ingestion runs (backend `sync_runs` table).
 
 ### `GET /api/v1/admin/stats`
 
-Platform counters: users, published events, active bookings, checked-in tickets, pending/failed
-notifications.
+Counts for users, organizers, published events, active/attended tickets, interests, unread notifications.
 
 ---
 
 ## Health
 
-- `GET /health` — process liveness, no DB access.
+- `GET /health` — process liveness.
 - `GET /ready` — verifies `SELECT 1` against PostgreSQL.
 
 ---
 
-## Typical demo flow
+## Demo flow
 
-```bash
-# 1. Organizer logs in and creates/publishes an event
-# 2. Organizer assigns handler@wesclass.dev to gate-A
-# 3. Visitor books, opens the ticket and refreshes the QR
-# 4. Handler downloads gate config (public key), scans online or offline
-# 5. Handler syncs the batch; duplicates are reported, not double-counted
-# 6. Organizer cancels the event; attendees receive an in-app cancellation notification
-```
+1. Organizer logs in and creates a `free_booking` event.
+2. Attendee books it → ticket + QR secret.
+3. Ticketing staff downloads the event manifest while online.
+4. Attendee shows the rotating QR; staff scans online or offline.
+5. Staff syncs the batch; duplicate scans are reported, not double-counted.
+6. Organizer cancels the event; ticket holders and interested users get an inbox notification and
+   simulated payments are refunded.
 
-`scripts/smoke.sh` executes this flow end-to-end and asserts each step.
+`scripts/smoke.sh` executes this flow end-to-end.

@@ -1,8 +1,8 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post, put};
-use chrono::{DateTime, Duration, Utc};
+use axum::routing::{delete, get, post};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -11,154 +11,164 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{
-    AttendeeRow, BookingStatus, Event, EventResponse, EventStatus, GateAssignment,
-    OrganizerProfile, Page, User, UserRole,
+    AccessType, AttendeeRow, Event, EventStatus, Organizer, Page, StaffRow, TicketStatus, User,
+    UserRole,
 };
 use crate::routes::helpers::{
-    active_booking_count, fetch_event_with_stats, fetch_event_with_stats_tx, fetch_organizer,
-    fetch_weather, load_owned_event, load_owned_event_for_update, offset, pagination,
-    trim_optional, trim_required,
+    EVENT_SELECT, load_owned_event, load_owned_event_for_update, offset, pagination, trim_optional,
+    trim_required,
 };
 use crate::services::notifications;
 use crate::state::AppState;
 
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/organizer/profile", put(upsert_profile))
+        .route("/organizer/profile", get(get_profile).put(upsert_profile))
         .route("/organizer/events", get(list_events).post(create_event))
         .route("/organizer/events/{id}", get(get_event).patch(update_event))
-        .route("/organizer/events/{id}/publish", post(publish_event))
         .route("/organizer/events/{id}/cancel", post(cancel_event))
         .route("/organizer/events/{id}/attendees", get(list_attendees))
-        .route("/organizer/events/{id}/handlers", post(assign_handler))
-        .route(
-            "/organizer/events/{id}/handlers/{handler_id}",
-            delete(remove_handler),
-        )
+        .route("/organizer/staff", get(list_staff).post(add_staff))
+        .route("/organizer/staff/{user_id}", delete(remove_staff))
 }
 
-fn require_organizer(user: &User) -> ApiResult<()> {
-    if matches!(user.role, UserRole::Organizer | UserRole::Admin) {
-        Ok(())
-    } else {
-        Err(AppError::forbidden(
-            "Only event organizers can perform this action",
-        ))
+fn organizer_scope(user: &User) -> ApiResult<Uuid> {
+    if user.role != UserRole::Organizer {
+        return Err(AppError::forbidden(
+            "Only organizer accounts can perform this action",
+        ));
     }
+    user.organizer_id
+        .ok_or_else(|| AppError::forbidden("Organizer account is not linked to an organizer"))
+}
+
+// ---------------------------------------------------------------------------
+// Organizer profile
+// ---------------------------------------------------------------------------
+async fn get_profile(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Organizer>> {
+    let organizer_id = organizer_scope(&user)?;
+    let organizer = sqlx::query_as::<_, Organizer>("SELECT * FROM organizers WHERE id = $1")
+        .bind(organizer_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Organizer not found"))?;
+    Ok(Json(organizer))
 }
 
 #[derive(Debug, Deserialize)]
 struct ProfileRequest {
-    organization_name: String,
-    contact_email: Option<String>,
-    description: Option<String>,
+    name: String,
+    certification_number: Option<String>,
+    support_email: Option<String>,
+    support_phone: Option<String>,
 }
 
 async fn upsert_profile(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     ApiJson(request): ApiJson<ProfileRequest>,
-) -> ApiResult<Json<OrganizerProfile>> {
-    require_organizer(&user)?;
-    let organization_name = trim_required(&request.organization_name, "organization_name", 200)?;
-    let contact_email = trim_optional(request.contact_email.as_deref());
-    if let Some(email) = &contact_email
+) -> ApiResult<Json<Organizer>> {
+    let organizer_id = organizer_scope(&user)?;
+    let name = trim_required(&request.name, "name", 200)?;
+    let certification_number = trim_optional(request.certification_number.as_deref());
+    let support_email = trim_optional(request.support_email.as_deref());
+    if let Some(email) = &support_email
         && (!email.contains('@') || email.chars().count() > 320)
     {
-        return Err(AppError::validation("contact_email is not valid"));
+        return Err(AppError::validation("support_email is not valid"));
     }
-    let description = trim_optional(request.description.as_deref());
-    if let Some(description) = &description
-        && description.chars().count() > 2_000
-    {
-        return Err(AppError::validation(
-            "description must be at most 2000 characters",
-        ));
-    }
+    let support_phone = trim_optional(request.support_phone.as_deref());
 
-    let profile = sqlx::query_as::<_, OrganizerProfile>(
+    let organizer = sqlx::query_as::<_, Organizer>(
         r#"
-        INSERT INTO organizer_profiles (user_id, organization_name, contact_email, description)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (user_id) DO UPDATE SET
-            organization_name = EXCLUDED.organization_name,
-            contact_email = EXCLUDED.contact_email,
-            description = EXCLUDED.description,
+        UPDATE organizers
+        SET name = $2,
+            certification_number = $3,
+            support_email = $4,
+            support_phone = $5,
             updated_at = now()
+        WHERE id = $1
         RETURNING *
         "#,
     )
-    .bind(user.id)
-    .bind(organization_name)
-    .bind(contact_email)
-    .bind(description)
+    .bind(organizer_id)
+    .bind(name)
+    .bind(certification_number)
+    .bind(support_email)
+    .bind(support_phone)
     .fetch_one(&state.db)
     .await?;
-
-    Ok(Json(profile))
+    Ok(Json(organizer))
 }
 
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
 #[derive(Debug, Deserialize)]
 struct EventInput {
     title: String,
     description: Option<String>,
-    category: Option<String>,
+    category: String,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
     venue_name: String,
-    address: String,
     district: Option<String>,
     latitude: Option<f64>,
     longitude: Option<f64>,
-    starts_at: DateTime<Utc>,
-    ends_at: Option<DateTime<Utc>>,
-    is_free: Option<bool>,
-    price_krw: Option<i32>,
+    is_outdoor: Option<bool>,
+    access_type: AccessType,
+    price: Option<i32>,
     capacity: Option<i32>,
-    image_url: Option<String>,
-    source_url: Option<String>,
+    poster_url: Option<String>,
+    homepage_url: Option<String>,
 }
 
 struct ValidatedEvent {
     title: String,
-    description: String,
+    description: Option<String>,
     category: String,
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
     venue_name: String,
-    address: String,
     district: Option<String>,
     latitude: Option<f64>,
     longitude: Option<f64>,
-    starts_at: DateTime<Utc>,
-    ends_at: Option<DateTime<Utc>>,
-    is_free: bool,
-    price_krw: i32,
+    is_outdoor: bool,
+    access_type: AccessType,
+    price: i32,
     capacity: Option<i32>,
-    image_url: Option<String>,
-    source_url: Option<String>,
+    remaining_capacity: Option<i32>,
+    poster_url: Option<String>,
+    homepage_url: Option<String>,
 }
 
 fn validate_event(input: EventInput) -> ApiResult<ValidatedEvent> {
     let title = trim_required(&input.title, "title", 200)?;
-    let description = input
-        .description
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_string();
-    if description.chars().count() > 5_000 {
+    let category = trim_required(&input.category, "category", 80)?;
+    let venue_name = trim_required(&input.venue_name, "venue_name", 200)?;
+    let description = trim_optional(input.description.as_deref());
+    if let Some(description) = &description
+        && description.chars().count() > 5_000
+    {
         return Err(AppError::validation(
             "description must be at most 5000 characters",
         ));
     }
-    let category = trim_optional(input.category.as_deref()).unwrap_or_else(|| "other".into());
-    if category.chars().count() > 80 {
-        return Err(AppError::validation("category is too long"));
-    }
-    let venue_name = trim_required(&input.venue_name, "venue_name", 200)?;
-    let address = trim_required(&input.address, "address", 300)?;
     let district = trim_optional(input.district.as_deref());
     if let Some(district) = &district
         && district.chars().count() > 80
     {
         return Err(AppError::validation("district is too long"));
+    }
+
+    if input.end_time < input.start_time {
+        return Err(AppError::validation("end_time must be after start_time"));
+    }
+    if input.end_time < Utc::now() {
+        return Err(AppError::validation("end_time must be in the future"));
     }
 
     let (latitude, longitude) = match (input.latitude, input.longitude) {
@@ -175,58 +185,68 @@ fn validate_event(input: EventInput) -> ApiResult<ValidatedEvent> {
         }
     };
 
-    if input.starts_at < Utc::now() - Duration::minutes(5) {
-        return Err(AppError::validation("starts_at must be in the future"));
+    let price = input.price.unwrap_or(0);
+    if price < 0 {
+        return Err(AppError::validation("price cannot be negative"));
     }
-    if let Some(ends_at) = input.ends_at
-        && ends_at <= input.starts_at
-    {
-        return Err(AppError::validation("ends_at must be after starts_at"));
-    }
+    let capacity = input.capacity;
+    let (price, capacity, remaining_capacity) = match input.access_type {
+        AccessType::FreeOpen => {
+            if capacity.is_some() || price != 0 {
+                return Err(AppError::validation(
+                    "free_open events cannot have capacity or price",
+                ));
+            }
+            (0, None, None)
+        }
+        AccessType::FreeBooking => {
+            let capacity = capacity.unwrap_or(0);
+            if capacity <= 0 {
+                return Err(AppError::validation(
+                    "free_booking events require capacity > 0",
+                ));
+            }
+            if price != 0 {
+                return Err(AppError::validation(
+                    "free_booking events must have price = 0",
+                ));
+            }
+            (0, Some(capacity), Some(capacity))
+        }
+        AccessType::Paid => {
+            let capacity = capacity.unwrap_or(0);
+            if capacity <= 0 {
+                return Err(AppError::validation("paid events require capacity > 0"));
+            }
+            if price <= 0 {
+                return Err(AppError::validation("paid events require price > 0"));
+            }
+            (price, Some(capacity), Some(capacity))
+        }
+    };
 
-    let price_krw = input.price_krw.unwrap_or(0);
-    if price_krw < 0 {
-        return Err(AppError::validation("price_krw cannot be negative"));
-    }
-    let is_free = input.is_free.unwrap_or(price_krw == 0);
-    if is_free && price_krw > 0 {
-        return Err(AppError::validation(
-            "free events cannot have a price above zero",
-        ));
-    }
-    if !is_free && price_krw == 0 {
-        return Err(AppError::validation(
-            "paid events must have price_krw greater than zero",
-        ));
-    }
-
-    if let Some(capacity) = input.capacity
-        && capacity <= 0
-    {
-        return Err(AppError::validation("capacity must be greater than zero"));
-    }
-
-    let image_url = trim_optional(input.image_url.as_deref());
-    let source_url = trim_optional(input.source_url.as_deref());
-    validate_url(image_url.as_deref(), "image_url")?;
-    validate_url(source_url.as_deref(), "source_url")?;
+    let poster_url = trim_optional(input.poster_url.as_deref());
+    let homepage_url = trim_optional(input.homepage_url.as_deref());
+    validate_url(poster_url.as_deref(), "poster_url")?;
+    validate_url(homepage_url.as_deref(), "homepage_url")?;
 
     Ok(ValidatedEvent {
         title,
         description,
         category,
+        start_time: input.start_time,
+        end_time: input.end_time,
         venue_name,
-        address,
         district,
         latitude,
         longitude,
-        starts_at: input.starts_at,
-        ends_at: input.ends_at,
-        is_free,
-        price_krw,
-        capacity: input.capacity,
-        image_url,
-        source_url,
+        is_outdoor: input.is_outdoor.unwrap_or(false),
+        access_type: input.access_type,
+        price,
+        capacity,
+        remaining_capacity,
+        poster_url,
+        homepage_url,
     })
 }
 
@@ -248,62 +268,52 @@ async fn create_event(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     ApiJson(input): ApiJson<EventInput>,
-) -> ApiResult<(StatusCode, Json<EventResponse>)> {
-    require_organizer(&user)?;
+) -> ApiResult<(StatusCode, Json<Event>)> {
+    let organizer_id = organizer_scope(&user)?;
     let event = validate_event(input)?;
 
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        r#"
-        INSERT INTO organizer_profiles (user_id, organization_name)
-        VALUES ($1, $2)
-        ON CONFLICT (user_id) DO NOTHING
-        "#,
-    )
-    .bind(user.id)
-    .bind(&user.display_name)
-    .execute(&mut *tx)
-    .await?;
-
-    let created = sqlx::query_as::<_, Event>(
+    let event_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO events (
-            external_source, organizer_id, title, description, category,
-            venue_name, address, district, latitude, longitude,
-            starts_at, ends_at, is_free, price_krw, capacity, image_url, source_url, status
+            organizer_id, created_by, source, title, description, category,
+            start_time, end_time, venue_name, district, latitude, longitude,
+            is_outdoor, access_type, price, capacity, remaining_capacity,
+            poster_url, homepage_url, status
         )
         VALUES (
-            'organizer', $1, $2, $3, $4,
-            $5, $6, $7, $8, $9,
-            $10, $11, $12, $13, $14, $15, $16, 'draft'
+            $1, $2, 'manual', $3, $4, $5,
+            $6, $7, $8, $9, $10, $11,
+            $12, $13, $14, $15, $16,
+            $17, $18, 'published'
         )
-        RETURNING *
+        RETURNING id
         "#,
     )
+    .bind(organizer_id)
     .bind(user.id)
     .bind(&event.title)
     .bind(&event.description)
     .bind(&event.category)
+    .bind(event.start_time)
+    .bind(event.end_time)
     .bind(&event.venue_name)
-    .bind(&event.address)
     .bind(&event.district)
     .bind(event.latitude)
     .bind(event.longitude)
-    .bind(event.starts_at)
-    .bind(event.ends_at)
-    .bind(event.is_free)
-    .bind(event.price_krw)
+    .bind(event.is_outdoor)
+    .bind(event.access_type)
+    .bind(event.price)
     .bind(event.capacity)
-    .bind(&event.image_url)
-    .bind(&event.source_url)
-    .fetch_one(&mut *tx)
+    .bind(event.remaining_capacity)
+    .bind(&event.poster_url)
+    .bind(&event.homepage_url)
+    .fetch_one(&state.db)
     .await?;
-    tx.commit().await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(EventResponse::from_event(created, None, None)),
-    ))
+    let created = crate::routes::helpers::fetch_event(&state.db, event_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Event not found"))?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,65 +327,50 @@ async fn list_events(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     ApiQuery(query): ApiQuery<OrganizerEventQuery>,
-) -> ApiResult<Json<Page<EventResponse>>> {
-    require_organizer(&user)?;
+) -> ApiResult<Json<Page<Event>>> {
+    if !matches!(user.role, UserRole::Organizer | UserRole::Admin) {
+        return Err(AppError::forbidden(
+            "Only organizer accounts can list events",
+        ));
+    }
     let (page, per_page) = pagination(query.page, query.per_page);
 
-    let mut count_qb =
-        QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM events e WHERE e.organizer_id = ");
-    count_qb.push_bind(user.id);
+    let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM events e WHERE 1=1");
+    if user.role != UserRole::Admin {
+        let organizer_id = organizer_scope(&user)?;
+        count_qb
+            .push(" AND e.organizer_id = ")
+            .push_bind(organizer_id);
+    }
     if let Some(status) = query.status {
         count_qb.push(" AND e.status = ").push_bind(status);
     }
     let total: i64 = count_qb.build_query_scalar().fetch_one(&state.db).await?;
 
-    let sql = r#"
-        SELECT e.*,
-               COALESCE(b.booked_count, 0)::bigint AS booked_count,
-               w.risk AS weather_risk
-        FROM events e
-        LEFT JOIN (
-            SELECT event_id, COUNT(*) AS booked_count
-            FROM bookings
-            WHERE status <> 'cancelled'
-            GROUP BY event_id
-        ) b ON b.event_id = e.id
-        LEFT JOIN weather_snapshots w ON w.event_id = e.id
-        WHERE e.organizer_id = 
-        "#;
-    let mut qb = QueryBuilder::<Postgres>::new(sql);
-    qb.push_bind(user.id);
+    let mut qb = QueryBuilder::<Postgres>::new(EVENT_SELECT);
+    qb.push(" WHERE 1=1");
+    if user.role != UserRole::Admin {
+        let organizer_id = organizer_scope(&user)?;
+        qb.push(" AND e.organizer_id = ").push_bind(organizer_id);
+    }
     if let Some(status) = query.status {
         qb.push(" AND e.status = ").push_bind(status);
     }
-    qb.push(" ORDER BY e.created_at DESC LIMIT ")
+    qb.push(" ORDER BY e.start_time DESC LIMIT ")
         .push_bind(per_page);
     qb.push(" OFFSET ").push_bind(offset(page, per_page));
 
     let events = qb.build_query_as::<Event>().fetch_all(&state.db).await?;
-    let data = events
-        .into_iter()
-        .map(|event| EventResponse::from_event(event, None, None))
-        .collect();
-    Ok(Json(Page::new(data, page, per_page, total)))
+    Ok(Json(Page::new(events, page, per_page, total)))
 }
 
 async fn get_event(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     ApiPath(event_id): ApiPath<Uuid>,
-) -> ApiResult<Json<EventResponse>> {
-    require_organizer(&user)?;
-    let owned = load_owned_event(&state.db, &user, event_id).await?;
-    let event = fetch_event_with_stats(&state.db, owned.id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Event not found"))?;
-    let organizer = match event.organizer_id {
-        Some(organizer_id) => fetch_organizer(&state.db, organizer_id).await?,
-        None => None,
-    };
-    let weather = fetch_weather(&state.db, event.id).await?;
-    Ok(Json(EventResponse::from_event(event, organizer, weather)))
+) -> ApiResult<Json<Event>> {
+    let event = load_owned_event(&state.db, &user, event_id).await?;
+    Ok(Json(event))
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,18 +378,18 @@ struct EventUpdate {
     title: Option<String>,
     description: Option<String>,
     category: Option<String>,
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
     venue_name: Option<String>,
-    address: Option<String>,
     district: Option<String>,
     latitude: Option<f64>,
     longitude: Option<f64>,
-    starts_at: Option<DateTime<Utc>>,
-    ends_at: Option<DateTime<Utc>>,
-    is_free: Option<bool>,
-    price_krw: Option<i32>,
+    is_outdoor: Option<bool>,
+    price: Option<i32>,
     capacity: Option<i32>,
-    image_url: Option<String>,
-    source_url: Option<String>,
+    poster_url: Option<String>,
+    homepage_url: Option<String>,
+    status: Option<EventStatus>,
 }
 
 async fn update_event(
@@ -402,50 +397,41 @@ async fn update_event(
     CurrentUser(user): CurrentUser,
     ApiPath(event_id): ApiPath<Uuid>,
     ApiJson(input): ApiJson<EventUpdate>,
-) -> ApiResult<Json<EventResponse>> {
-    require_organizer(&user)?;
+) -> ApiResult<Json<Event>> {
     let mut tx = state.db.begin().await?;
     let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
-    if event.status == EventStatus::Cancelled {
-        return Err(AppError::conflict("Cancelled events cannot be edited"));
+    if matches!(event.status, EventStatus::Cancelled | EventStatus::Ended) {
+        return Err(AppError::conflict(
+            "Cancelled or ended events cannot be edited",
+        ));
     }
 
-    // Validate each field only when supplied.
     let title = input
         .title
         .as_deref()
         .map(|value| trim_required(value, "title", 200))
         .transpose()?;
-    let description = input.description.as_deref().map(str::trim).map(|value| {
-        if value.chars().count() > 5_000 {
-            Err(AppError::validation(
-                "description must be at most 5000 characters",
-            ))
-        } else {
-            Ok(value.to_string())
-        }
-    });
-    let description = description.transpose()?;
     let category = input
         .category
         .as_deref()
-        .map(|value| trim_optional(Some(value)))
-        .map(|value| value.unwrap_or_else(|| "other".into()));
-    if let Some(category) = &category
-        && category.chars().count() > 80
-    {
-        return Err(AppError::validation("category is too long"));
-    }
+        .map(|value| trim_required(value, "category", 80))
+        .transpose()?;
     let venue_name = input
         .venue_name
         .as_deref()
         .map(|value| trim_required(value, "venue_name", 200))
         .transpose()?;
-    let address = input
-        .address
+    let description = input
+        .description
         .as_deref()
-        .map(|value| trim_required(value, "address", 300))
-        .transpose()?;
+        .map(|value| trim_optional(Some(value)));
+    if let Some(Some(description)) = &description
+        && description.chars().count() > 5_000
+    {
+        return Err(AppError::validation(
+            "description must be at most 5000 characters",
+        ));
+    }
     let district = input
         .district
         .as_deref()
@@ -456,8 +442,7 @@ async fn update_event(
         return Err(AppError::validation("district is too long"));
     }
 
-    let coordinates_supplied = input.latitude.is_some() || input.longitude.is_some();
-    if coordinates_supplied {
+    if input.latitude.is_some() || input.longitude.is_some() {
         match (input.latitude, input.longitude) {
             (Some(lat), Some(lon))
                 if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {}
@@ -469,65 +454,83 @@ async fn update_event(
         }
     }
 
-    let starts_at = input.starts_at.unwrap_or(event.starts_at);
-    let ends_at = input.ends_at.or(event.ends_at);
-    if input.starts_at.is_some() && starts_at < Utc::now() - Duration::minutes(5) {
-        return Err(AppError::validation("starts_at must be in the future"));
+    let start_time = input.start_time.unwrap_or(event.start_time);
+    let end_time = input.end_time.unwrap_or(event.end_time);
+    if end_time < start_time {
+        return Err(AppError::validation("end_time must be after start_time"));
     }
-    if let Some(ends_at) = ends_at
-        && ends_at <= starts_at
-    {
-        return Err(AppError::validation("ends_at must be after starts_at"));
-    }
-
-    let price_krw = input.price_krw.unwrap_or(event.price_krw);
-    let is_free = input.is_free.unwrap_or(event.is_free);
-    if price_krw < 0 {
-        return Err(AppError::validation("price_krw cannot be negative"));
-    }
-    if is_free && price_krw > 0 {
+    let status = input.status.unwrap_or(event.status);
+    if matches!(status, EventStatus::Cancelled | EventStatus::Ended) {
         return Err(AppError::validation(
-            "free events cannot have a price above zero",
+            "Use the cancel endpoint to cancel an event; ended is automatic",
         ));
     }
-    if !is_free && price_krw == 0 {
-        return Err(AppError::validation(
-            "paid events must have price_krw greater than zero",
-        ));
-    }
-    if let Some(capacity) = input.capacity {
-        if capacity <= 0 {
-            return Err(AppError::validation("capacity must be greater than zero"));
-        }
-        let booked = active_booking_count(&mut tx, event.id).await?;
-        if (capacity as i64) < booked {
-            return Err(AppError::conflict(
-                "capacity cannot be lower than the number of active bookings",
-            ));
-        }
-    }
 
-    let image_url = input
-        .image_url
+    let (capacity, remaining_capacity) = match event.access_type {
+        AccessType::FreeOpen => {
+            if input.capacity.is_some() || input.price.unwrap_or(0) != 0 {
+                return Err(AppError::validation(
+                    "free_open events cannot have capacity or price",
+                ));
+            }
+            (None, None)
+        }
+        AccessType::FreeBooking | AccessType::Paid => {
+            let old_capacity = event.capacity.unwrap_or(0);
+            let old_remaining = event.remaining_capacity.unwrap_or(0);
+            let sold = (old_capacity - old_remaining).max(0);
+            let new_capacity = input.capacity.unwrap_or(old_capacity);
+            if new_capacity <= 0 {
+                return Err(AppError::validation("capacity must be greater than zero"));
+            }
+            if new_capacity < sold {
+                return Err(AppError::conflict(
+                    "capacity cannot be lower than the number of sold tickets",
+                ));
+            }
+            let new_price = input.price.unwrap_or(event.price);
+            if event.access_type == AccessType::Paid && new_price <= 0 {
+                return Err(AppError::validation("paid events require price > 0"));
+            }
+            if event.access_type == AccessType::FreeBooking
+                && (new_price != 0 || input.price.unwrap_or(0) != 0)
+            {
+                return Err(AppError::validation(
+                    "free_booking events must have price = 0",
+                ));
+            }
+            (Some(new_capacity), Some(new_capacity - sold))
+        }
+    };
+
+    let new_price = match event.access_type {
+        AccessType::FreeOpen | AccessType::FreeBooking => 0,
+        AccessType::Paid => input.price.unwrap_or(event.price),
+    };
+    if new_price < 0 {
+        return Err(AppError::validation("price cannot be negative"));
+    }
+    let poster_url = input
+        .poster_url
         .as_deref()
         .map(|value| trim_optional(Some(value)));
-    let source_url = input
-        .source_url
+    let homepage_url = input
+        .homepage_url
         .as_deref()
         .map(|value| trim_optional(Some(value)));
-    if let Some(Some(url)) = &image_url {
-        validate_url(Some(url), "image_url")?;
+    if let Some(Some(url)) = &poster_url {
+        validate_url(Some(url), "poster_url")?;
     }
-    if let Some(Some(url)) = &source_url {
-        validate_url(Some(url), "source_url")?;
+    if let Some(Some(url)) = &homepage_url {
+        validate_url(Some(url), "homepage_url")?;
     }
 
-    let notify_attendees = event.status == EventStatus::Published
-        && (input.starts_at.is_some()
-            || input.ends_at.is_some()
+    let notify = event.status != EventStatus::Cancelled
+        && (input.start_time.is_some()
+            || input.end_time.is_some()
             || input.venue_name.is_some()
-            || input.address.is_some()
-            || input.title.is_some());
+            || input.title.is_some()
+            || input.status == Some(EventStatus::Postponed));
 
     let mut qb = QueryBuilder::<Postgres>::new("UPDATE events SET updated_at = now()");
     if let Some(value) = &title {
@@ -542,106 +545,52 @@ async fn update_event(
     if let Some(value) = &venue_name {
         qb.push(", venue_name = ").push_bind(value.clone());
     }
-    if let Some(value) = &address {
-        qb.push(", address = ").push_bind(value.clone());
-    }
     if let Some(value) = &district {
         qb.push(", district = ").push_bind(value.clone());
     }
-    if let Some(value) = input.latitude {
-        qb.push(", latitude = ").push_bind(value);
+    if input.latitude.is_some() {
+        qb.push(", latitude = ").push_bind(input.latitude);
+        qb.push(", longitude = ").push_bind(input.longitude);
     }
-    if let Some(value) = input.longitude {
-        qb.push(", longitude = ").push_bind(value);
+    if input.start_time.is_some() {
+        qb.push(", start_time = ").push_bind(start_time);
     }
-    if input.starts_at.is_some() {
-        qb.push(", starts_at = ").push_bind(starts_at);
+    if input.end_time.is_some() {
+        qb.push(", end_time = ").push_bind(end_time);
     }
-    if input.ends_at.is_some() {
-        qb.push(", ends_at = ").push_bind(ends_at);
+    if let Some(value) = input.is_outdoor {
+        qb.push(", is_outdoor = ").push_bind(value);
     }
-    if input.is_free.is_some() {
-        qb.push(", is_free = ").push_bind(is_free);
+    qb.push(", price = ").push_bind(new_price);
+    qb.push(", capacity = ").push_bind(capacity);
+    qb.push(", remaining_capacity = ")
+        .push_bind(remaining_capacity);
+    if let Some(value) = &poster_url {
+        qb.push(", poster_url = ").push_bind(value.clone());
     }
-    if input.price_krw.is_some() {
-        qb.push(", price_krw = ").push_bind(price_krw);
+    if let Some(value) = &homepage_url {
+        qb.push(", homepage_url = ").push_bind(value.clone());
     }
-    if let Some(capacity) = input.capacity {
-        qb.push(", capacity = ").push_bind(capacity);
-    }
-    if let Some(value) = &image_url {
-        qb.push(", image_url = ").push_bind(value.clone());
-    }
-    if let Some(value) = &source_url {
-        qb.push(", source_url = ").push_bind(value.clone());
-    }
+    qb.push(", status = ").push_bind(status);
     qb.push(" WHERE id = ").push_bind(event.id);
-    qb.push(" RETURNING *");
+    qb.push(" RETURNING id");
 
-    let updated = qb.build_query_as::<Event>().fetch_one(&mut *tx).await?;
-    if notify_attendees {
-        notifications::enqueue_event_updated(&mut tx, &updated).await?;
-    }
-    let enriched = fetch_event_with_stats_tx(&mut tx, updated.id)
+    let _: Uuid = qb.build_query_scalar().fetch_one(&mut *tx).await?;
+
+    let updated = crate::routes::helpers::fetch_event_tx(&mut tx, event.id)
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
+    let batch = if notify {
+        Some(notifications::create_event_updated(&mut tx, &updated).await?)
+    } else {
+        None
+    };
     tx.commit().await?;
 
-    Ok(Json(EventResponse::from_event(enriched, None, None)))
-}
-
-async fn publish_event(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    ApiPath(event_id): ApiPath<Uuid>,
-) -> ApiResult<Json<EventResponse>> {
-    require_organizer(&user)?;
-    let mut tx = state.db.begin().await?;
-    let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
-
-    if event.status == EventStatus::Cancelled {
-        return Err(AppError::conflict("Cancelled events cannot be published"));
+    if let Some(batch) = batch {
+        notifications::spawn_push(state.clone(), batch, "event_updated", Some(event.id));
     }
-    if event.status == EventStatus::Completed {
-        return Err(AppError::conflict("Completed events cannot be published"));
-    }
-    if event.status == EventStatus::Published {
-        let enriched = fetch_event_with_stats_tx(&mut tx, event.id)
-            .await?
-            .ok_or_else(|| AppError::not_found("Event not found"))?;
-        tx.commit().await?;
-        return Ok(Json(EventResponse::from_event(enriched, None, None)));
-    }
-
-    if event.title.trim().is_empty() || event.venue_name.trim().is_empty() {
-        return Err(AppError::validation(
-            "title and venue_name are required before publishing",
-        ));
-    }
-    if event.starts_at <= Utc::now() {
-        return Err(AppError::validation(
-            "starts_at must be in the future before publishing",
-        ));
-    }
-    if let Some(capacity) = event.capacity {
-        let booked = active_booking_count(&mut tx, event.id).await?;
-        if booked > capacity as i64 {
-            return Err(AppError::conflict(
-                "capacity is lower than the number of active bookings",
-            ));
-        }
-    }
-
-    sqlx::query("UPDATE events SET status = 'published', updated_at = now() WHERE id = $1")
-        .bind(event.id)
-        .execute(&mut *tx)
-        .await?;
-    let enriched = fetch_event_with_stats_tx(&mut tx, event.id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Event not found"))?;
-    tx.commit().await?;
-
-    Ok(Json(EventResponse::from_event(enriched, None, None)))
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,20 +603,18 @@ async fn cancel_event(
     CurrentUser(user): CurrentUser,
     ApiPath(event_id): ApiPath<Uuid>,
     ApiJson(request): ApiJson<CancelRequest>,
-) -> ApiResult<Json<EventResponse>> {
-    require_organizer(&user)?;
+) -> ApiResult<Json<Event>> {
     let mut tx = state.db.begin().await?;
     let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
-
-    if event.status == EventStatus::Completed {
-        return Err(AppError::conflict("Completed events cannot be cancelled"));
-    }
     if event.status == EventStatus::Cancelled {
-        let enriched = fetch_event_with_stats_tx(&mut tx, event.id)
+        let current = crate::routes::helpers::fetch_event_tx(&mut tx, event.id)
             .await?
             .ok_or_else(|| AppError::not_found("Event not found"))?;
         tx.commit().await?;
-        return Ok(Json(EventResponse::from_event(enriched, None, None)));
+        return Ok(Json(current));
+    }
+    if event.status == EventStatus::Ended {
+        return Err(AppError::conflict("Ended events cannot be cancelled"));
     }
 
     let reason = request
@@ -683,31 +630,46 @@ async fn cancel_event(
         ));
     }
 
+    sqlx::query("UPDATE events SET status = 'cancelled', updated_at = now() WHERE id = $1")
+        .bind(event.id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         r#"
-        UPDATE events
-        SET status = 'cancelled', cancellation_reason = $2, updated_at = now()
-        WHERE id = $1
+        UPDATE tickets
+        SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+        WHERE event_id = $1 AND status = 'registered'
         "#,
     )
     .bind(event.id)
-    .bind(&reason)
     .execute(&mut *tx)
     .await?;
-    let notified = notifications::enqueue_event_cancelled(&mut tx, &event, &reason).await?;
-    tracing::info!(event_id = %event.id, notified, "event cancelled and attendees notified");
+    sqlx::query(
+        r#"
+        UPDATE payments p
+        SET status = 'refunded', updated_at = now()
+        FROM tickets t
+        WHERE p.ticket_id = t.id AND t.event_id = $1 AND p.status = 'success'
+        "#,
+    )
+    .bind(event.id)
+    .execute(&mut *tx)
+    .await?;
 
-    let enriched = fetch_event_with_stats_tx(&mut tx, event.id)
+    let batch = notifications::create_event_cancelled(&mut tx, &event, &reason).await?;
+    let updated = crate::routes::helpers::fetch_event_tx(&mut tx, event.id)
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
     tx.commit().await?;
+    tracing::info!(event_id = %event.id, recipients = batch.user_ids.len(), "event cancelled");
+    notifications::spawn_push(state.clone(), batch, "event_cancelled", Some(event.id));
 
-    Ok(Json(EventResponse::from_event(enriched, None, None)))
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Deserialize)]
 struct AttendeeQuery {
-    status: Option<BookingStatus>,
+    status: Option<TicketStatus>,
     page: Option<i64>,
     per_page: Option<i64>,
 }
@@ -718,14 +680,13 @@ async fn list_attendees(
     ApiPath(event_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<AttendeeQuery>,
 ) -> ApiResult<Json<Page<AttendeeRow>>> {
-    require_organizer(&user)?;
     let event = load_owned_event(&state.db, &user, event_id).await?;
     let (page, per_page) = pagination(query.page, query.per_page);
 
     let total: i64 = sqlx::query_scalar(
         r#"
-        SELECT COUNT(*) FROM bookings b
-        WHERE b.event_id = $1 AND ($2::booking_status IS NULL OR b.status = $2)
+        SELECT COUNT(*) FROM tickets t
+        WHERE t.event_id = $1 AND ($2::text IS NULL OR t.status = $2)
         "#,
     )
     .bind(event.id)
@@ -736,21 +697,20 @@ async fn list_attendees(
     let rows = sqlx::query_as::<_, AttendeeRow>(
         r#"
         SELECT
-            b.id AS booking_id,
-            b.status AS booking_status,
-            b.payment_status,
-            b.booked_at,
-            u.id AS user_id,
-            u.display_name,
-            u.email,
             t.id AS ticket_id,
-            t.status AS ticket_status,
-            t.checked_in_at
-        FROM bookings b
-        JOIN users u ON u.id = b.user_id
-        LEFT JOIN tickets t ON t.booking_id = b.id
-        WHERE b.event_id = $1 AND ($2::booking_status IS NULL OR b.status = $2)
-        ORDER BY b.booked_at DESC
+            u.id AS user_id,
+            u.name,
+            u.email,
+            t.status,
+            t.booked_at,
+            t.scanned_at,
+            p.amount,
+            p.status AS payment_status
+        FROM tickets t
+        JOIN users u ON u.id = t.user_id
+        LEFT JOIN payments p ON p.ticket_id = t.id
+        WHERE t.event_id = $1 AND ($2::text IS NULL OR t.status = $2)
+        ORDER BY t.booked_at DESC
         LIMIT $3 OFFSET $4
         "#,
     )
@@ -764,91 +724,103 @@ async fn list_attendees(
     Ok(Json(Page::new(rows, page, per_page, total)))
 }
 
-#[derive(Debug, Deserialize)]
-struct AssignHandlerRequest {
-    email: String,
-    gate_id: Option<String>,
-}
-
-async fn assign_handler(
+// ---------------------------------------------------------------------------
+// Staff management for the organizer's ticketing accounts
+// ---------------------------------------------------------------------------
+async fn list_staff(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    ApiPath(event_id): ApiPath<Uuid>,
-    ApiJson(request): ApiJson<AssignHandlerRequest>,
-) -> ApiResult<(StatusCode, Json<GateAssignment>)> {
-    require_organizer(&user)?;
-    load_owned_event(&state.db, &user, event_id).await?;
+) -> ApiResult<Json<Vec<StaffRow>>> {
+    let organizer_id = organizer_scope(&user)?;
+    let staff = sqlx::query_as::<_, StaffRow>(
+        r#"
+        SELECT id, email, name, role, is_active, last_login_at
+        FROM users
+        WHERE organizer_id = $1 AND role IN ('organizer', 'ticketing')
+        ORDER BY role, name
+        "#,
+    )
+    .bind(organizer_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(staff))
+}
 
+#[derive(Debug, Deserialize)]
+struct AddStaffRequest {
+    email: String,
+}
+
+async fn add_staff(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(request): ApiJson<AddStaffRequest>,
+) -> ApiResult<(StatusCode, Json<StaffRow>)> {
+    let organizer_id = organizer_scope(&user)?;
     let email = request.email.trim().to_ascii_lowercase();
-    if !email.contains('@') {
-        return Err(AppError::validation("A valid handler email is required"));
-    }
-    let gate_id = request
-        .gate_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|gate| !gate.is_empty())
-        .unwrap_or("gate-1");
-    if gate_id.chars().count() > 64 {
-        return Err(AppError::validation("gate_id is too long"));
-    }
-
-    let handler = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
+    let target = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| {
-            AppError::not_found("Handler account not found; ask them to sign in first")
+            AppError::not_found("User not found; ask them to sign in to the app first")
         })?;
-    if !matches!(handler.role, UserRole::Handler | UserRole::Admin) {
+
+    if target.role == UserRole::Admin {
         return Err(AppError::conflict(
-            "The user must have the handler role before being assigned to a gate",
+            "Admin accounts cannot be assigned as staff",
+        ));
+    }
+    if target.role == UserRole::Organizer && target.organizer_id != Some(organizer_id) {
+        return Err(AppError::conflict(
+            "This user already belongs to another organizer",
+        ));
+    }
+    if target.organizer_id.is_some() && target.organizer_id != Some(organizer_id) {
+        return Err(AppError::conflict(
+            "This user already belongs to another organizer",
+        ));
+    }
+
+    let staff = sqlx::query_as::<_, StaffRow>(
+        r#"
+        UPDATE users
+        SET role = 'ticketing', organizer_id = $2, updated_at = now()
+        WHERE id = $1
+        RETURNING id, email, name, role, is_active, last_login_at
+        "#,
+    )
+    .bind(target.id)
+    .bind(organizer_id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok((StatusCode::CREATED, Json(staff)))
+}
+
+async fn remove_staff(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiPath(staff_id): ApiPath<Uuid>,
+) -> ApiResult<StatusCode> {
+    let organizer_id = organizer_scope(&user)?;
+    let target =
+        sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1 AND organizer_id = $2")
+            .bind(staff_id)
+            .bind(organizer_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::not_found("Staff member not found"))?;
+    if target.role != UserRole::Ticketing {
+        return Err(AppError::conflict(
+            "Only ticketing staff can be removed from the organizer",
         ));
     }
 
     sqlx::query(
-        r#"
-        INSERT INTO gate_assignments (event_id, handler_id, gate_id)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (event_id, handler_id, gate_id) DO NOTHING
-        "#,
+        "UPDATE users SET role = 'attendee', organizer_id = NULL, updated_at = now() WHERE id = $1",
     )
-    .bind(event_id)
-    .bind(handler.id)
-    .bind(gate_id)
+    .bind(staff_id)
     .execute(&state.db)
     .await?;
-
-    let assignment = sqlx::query_as::<_, GateAssignment>(
-        r#"
-        SELECT * FROM gate_assignments
-        WHERE event_id = $1 AND handler_id = $2 AND gate_id = $3
-        "#,
-    )
-    .bind(event_id)
-    .bind(handler.id)
-    .bind(gate_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    Ok((StatusCode::CREATED, Json(assignment)))
-}
-
-async fn remove_handler(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    ApiPath((event_id, handler_id)): ApiPath<(Uuid, Uuid)>,
-) -> ApiResult<StatusCode> {
-    require_organizer(&user)?;
-    load_owned_event(&state.db, &user, event_id).await?;
-    let result =
-        sqlx::query("DELETE FROM gate_assignments WHERE event_id = $1 AND handler_id = $2")
-            .bind(event_id)
-            .bind(handler_id)
-            .execute(&state.db)
-            .await?;
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Handler assignment not found"));
-    }
     Ok(StatusCode::NO_CONTENT)
 }

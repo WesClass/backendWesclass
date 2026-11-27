@@ -27,12 +27,10 @@ pub struct Config {
     pub seoul_api_key: Option<String>,
     pub seoul_api_base: String,
     pub open_meteo_base: String,
-    pub ticket_signing_key: Option<String>,
-    pub qr_ttl_secs: i64,
+    pub qr_period_secs: i64,
     pub run_workers: bool,
     pub seoul_sync_interval: Duration,
     pub weather_refresh_interval: Duration,
-    pub notification_interval: Duration,
     pub fcm: Option<FcmConfig>,
 }
 
@@ -65,14 +63,12 @@ impl Config {
         let fcm_private_key = optional_env("FCM_PRIVATE_KEY");
         let fcm = match (fcm_project_id, fcm_client_email, fcm_private_key) {
             (None, None, None) => None,
-            (Some(project_id), Some(client_email), Some(private_key)) => {
-                Some(FcmConfig {
-                    project_id,
-                    client_email,
-                    // Env files commonly store the PEM with literal \n sequences.
-                    private_key: private_key.replace("\\n", "\n"),
-                })
-            }
+            (Some(project_id), Some(client_email), Some(private_key)) => Some(FcmConfig {
+                project_id,
+                client_email,
+                // Env files commonly store the PEM with literal \n sequences.
+                private_key: private_key.replace("\\n", "\n"),
+            }),
             _ => bail!(
                 "FCM is partially configured: set FCM_PROJECT_ID, FCM_CLIENT_EMAIL and FCM_PRIVATE_KEY together"
             ),
@@ -82,7 +78,7 @@ impl Config {
             app_env,
             database_url: env_string(
                 "DATABASE_URL",
-                "postgres://postgres:postgres@localhost:5432/wesclass",
+                "postgres://postgres:postgres@localhost:5432/seoroute",
             ),
             bind_addr,
             jwt_secret,
@@ -94,17 +90,13 @@ impl Config {
             seoul_api_key: optional_env("SEOUL_OPEN_API_KEY"),
             seoul_api_base: env_string("SEOUL_API_BASE", "http://openapi.seoul.go.kr:8088"),
             open_meteo_base: env_string("OPEN_METEO_BASE", "https://api.open-meteo.com"),
-            ticket_signing_key: optional_env("TICKET_SIGNING_KEY"),
-            qr_ttl_secs: env_parse::<i64>("QR_TTL_SECS", 120)?.clamp(30, 300),
+            qr_period_secs: env_parse::<i64>("QR_PERIOD_SECS", 15)?.clamp(5, 60),
             run_workers: env_bool("RUN_WORKERS", true)?,
             seoul_sync_interval: Duration::from_secs(
                 env_parse::<u64>("SEOUL_SYNC_INTERVAL_SECS", 21_600)?.max(60),
             ),
             weather_refresh_interval: Duration::from_secs(
                 env_parse::<u64>("WEATHER_REFRESH_INTERVAL_SECS", 1_800)?.max(60),
-            ),
-            notification_interval: Duration::from_secs(
-                env_parse::<u64>("NOTIFICATION_INTERVAL_SECS", 15)?.max(5),
             ),
             fcm,
         };
@@ -122,18 +114,16 @@ impl Config {
             jwt_secret: "test-jwt-secret-that-is-long-enough-for-tests".to_string(),
             jwt_ttl_hours: 1,
             dev_auth_enabled: true,
-            admin_emails: Vec::new(),
+            admin_emails: vec!["admin@test.dev".to_string()],
             cors_origins: vec!["*".to_string()],
             firebase_project_id: None,
             seoul_api_key: None,
             seoul_api_base: "http://127.0.0.1:9".to_string(),
             open_meteo_base: "http://127.0.0.1:9".to_string(),
-            ticket_signing_key: None,
-            qr_ttl_secs: 120,
+            qr_period_secs: 15,
             run_workers: false,
             seoul_sync_interval: Duration::from_secs(21_600),
             weather_refresh_interval: Duration::from_secs(1_800),
-            notification_interval: Duration::from_secs(15),
             fcm: None,
         }
     }
