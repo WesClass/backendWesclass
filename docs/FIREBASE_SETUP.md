@@ -24,8 +24,9 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
 | FCM service account | configured and verified (invalid test token was rejected/deleted) |
 | Android debug SHA-1 | `1B:39:9D:5E:66:B7:86:48:2F:EE:58:F9:DA:21:7F:37:54:F9:1D:21` |
 | Android debug SHA-256 | `7C:92:F2:75:31:1A:87:ED:E1:05:04:C3:8B:54:58:9A:3B:C5:76:AE:5D:25:E1:FD:3C:36:70:92:E2:D2:9E:0E` |
-| `google-services.json` | regenerated with OAuth clients after SHA registration |
-| Pending | release keystore SHA-1/SHA-256 before the demo |
+| Android release SHA-1 | `F2:5D:21:CB:D1:AE:E3:27:F4:6A:E0:7C:6E:37:63:A0:F5:55:0C:D4` |
+| Android release SHA-256 | `A7:3A:34:1C:9F:27:F8:FB:A2:C9:8C:4E:D6:F3:44:CD:C8:34:69:4E:58:CB:A1:59:3F:B0:1A:6A:5F:F4:B2:DE` |
+| `google-services.json` | regenerated after registering both debug and release fingerprints |
 
 ---
 
