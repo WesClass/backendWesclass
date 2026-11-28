@@ -20,8 +20,9 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
 | Firebase App ID | `1:943460087410:android:93bc42a741b3d150aa34eb` |
 | Google Sign-In | enabled via `firebase deploy --only auth` |
 | Android config file | `firebase/google-services.json` (gitignored; copy to the Android app module) |
-| Backend env | `FIREBASE_PROJECT_ID=mobdevfinpro` |
-| Pending | Android SHA-1/SHA-256 registration, FCM service-account JSON |
+| Backend env | `FIREBASE_PROJECT_ID=mobdevfinpro`, `FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json` |
+| FCM service account | configured and verified (invalid test token was rejected/deleted) |
+| Pending | Android SHA-1/SHA-256 registration; regenerate `google-services.json` afterward |
 
 ---
 
@@ -55,6 +56,17 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
        -alias androiddebugkey -storepass android -keypass android
      ```
    - Add the release keystore fingerprints too before the demo.
+   - Register a fingerprint with the CLI:
+     ```bash
+     npx -y firebase-tools@latest apps:android:sha:create \
+       1:943460087410:android:93bc42a741b3d150aa34eb <SHA1-or-SHA256>
+     ```
+   - Regenerate the Android config after adding fingerprints:
+     ```bash
+     npx -y firebase-tools@latest apps:sdkconfig ANDROID \
+       1:943460087410:android:93bc42a741b3d150aa34eb --project mobdevfinpro \
+       > firebase/google-services.json
+     ```
 5. Make sure the Android app uses the Firebase `GoogleAuthProvider` / Credential Manager flow and
    obtains an **ID token**, not just an access token.
 
