@@ -12,6 +12,7 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{Organizer, SyncRun, User, UserRole};
+use crate::routes::helpers::ensure_no_nul;
 use crate::services::seoul::SeoulClient;
 use crate::services::weather;
 use crate::state::AppState;
@@ -81,7 +82,14 @@ async fn update_role(
             }
             Some(organizer_id)
         }
-        UserRole::Attendee | UserRole::Admin => None,
+        UserRole::Attendee | UserRole::Admin => {
+            if request.organizer_id.is_some() {
+                return Err(AppError::validation(
+                    "organizer_id must be null or omitted for attendee/admin roles",
+                ));
+            }
+            None
+        }
     };
 
     let updated = sqlx::query_as::<_, User>(
@@ -152,6 +160,7 @@ async fn create_organizer(
 ) -> ApiResult<(StatusCode, Json<Organizer>)> {
     require_admin(&admin)?;
     let name = request.name.trim();
+    ensure_no_nul(name, "name")?;
     if name.is_empty() || name.chars().count() > 200 {
         return Err(AppError::validation(
             "name must be between 1 and 200 characters",

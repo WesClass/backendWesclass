@@ -23,7 +23,7 @@ Content-Type: application/json
 `/api/v1/auth/firebase` is an alias. The backend verifies the token against Google's JWKS and upserts the
 user by `firebase_uid` (or adopts the UID for a seeded email on first real login).
 
-### Dev login (QA only, `DEV_AUTH_ENABLED=true`)
+### Dev login (QA only, `DEV_AUTH_ENABLED=true`; disabled by default)
 
 ```http
 POST /api/v1/auth/dev
@@ -158,7 +158,7 @@ Event and ticket status names in JSON are lowercase snake_case.
 | `is_outdoor` | `true` / `false` |
 | `from`, `to` | Date or RFC 3339; `YYYY-MM-DD` means KST start/end of day |
 | `sort` | `soonest` (default), `popular` (interest count), `newest` |
-| `page`, `per_page` | Default 1 / 20, max 100 |
+| `page`, `per_page` | Default 1 / 20; `page` is clamped to 1–10,000 and `per_page` to 1–100 |
 
 Only `published`/`postponed` events whose `end_time` has not passed are returned. Response is
 `{ "data": [Event], "meta": { "page", "per_page", "total", "total_pages" } }`.
@@ -272,6 +272,7 @@ and writes a `general` notification. Returns `204`.
 ### `GET /api/v1/me/tickets?page=1&per_page=20`
 
 Paginated `TicketView`s for the current user, newest booking first. Includes cancelled/attended history.
+`GET /api/v1/me/bookings` is an alias.
 
 ### `GET /api/v1/me/dashboard`
 
@@ -320,8 +321,8 @@ bytes). The message is the decimal counter as ASCII, with no padding. Always emi
 - The attendee app regenerates the token every period; the backend's QR response includes the secret and a
   current token.
 - The gate accepts the current window and one adjacent window (±1) for clock skew.
-- The server verifies the HMAC against the scan timestamp when syncing; a stale but authentic code is
-  reported as `expired`, a forged code/ticket mismatch as `invalid`.
+- The server verifies the HMAC against the scan timestamp when syncing; a stale but authentic code
+  (up to 10 minutes old) is reported as `expired`, a forged code/ticket mismatch as `invalid`.
 - The secret is a bearer credential for that ticket. Store it with Android
   `EncryptedSharedPreferences`, never log it, and never include it in UI.
 
@@ -355,7 +356,9 @@ Alias: `POST /api/v1/me/push-token`.
 { "fcm_token": "<registration-token>", "platform": "android" }
 ```
 
-Upserts by FCM token. Response is metadata `{id, platform, created_at, updated_at}`.
+Upserts by FCM token for the same user. If the token is already registered to another account, the
+request returns `409`; unregister it from the old account first. Response is metadata
+`{id, platform, created_at, updated_at}`.
 
 ### `DELETE /api/v1/me/device-tokens`
 
@@ -396,7 +399,10 @@ Marks read; returns `204`. Idempotent.
 ## Organizer endpoints
 
 An organizer account must belong to an `organizers` row. Organizers may only manage events whose
-`organizer_id` matches their own; admins can manage all.
+`organizer_id` matches their own; admins can manage all **event-scoped** organizer routes. Organizer
+profile, staff management, and event creation require an actual organizer account (admins receive
+`403`). Event-scoped organizer routes return `403` for non-organizer roles and `404` for another
+organizer's event (anti-enumeration).
 
 ### `GET /api/v1/organizer/profile`
 
@@ -462,8 +468,8 @@ Any subset of the creation fields plus `status` (`published` or `postponed`).
 - `access_type` cannot change.
 - Capacity can be increased/reduced, but not below sold seats.
 - Price/status rules are revalidated.
-- Time/title/venue/address changes (or setting `postponed`) queue `event_updated` notifications for
-  ticket holders and interested users.
+- Title/time/venue/district/coordinates/outdoor changes (or setting `postponed`) queue
+  `event_updated` notifications for ticket holders and interested users.
 - Cancelled/ended events cannot be edited. Use the cancel endpoint.
 
 ### `POST /api/v1/organizer/events/{id}/cancel`
@@ -483,19 +489,24 @@ Idempotent. Ended events return `409`.
 
 ### `GET /api/v1/organizer/events/{id}/attendees?status=registered&page=1&per_page=50`
 
-Returns paginated ticket rows:
+Returns a paginated `Page<AttendeeRow>`:
 
 ```json
 {
-  "ticket_id": "...",
-  "user_id": "...",
-  "name": "Kim Minji",
-  "email": "attendee1@example.com",
-  "status": "registered",
-  "booked_at": "...",
-  "scanned_at": null,
-  "amount": null,
-  "payment_status": null
+  "data": [
+    {
+      "ticket_id": "...",
+      "user_id": "...",
+      "name": "Kim Minji",
+      "email": "attendee1@example.com",
+      "status": "registered",
+      "booked_at": "...",
+      "scanned_at": null,
+      "amount": null,
+      "payment_status": null
+    }
+  ],
+  "meta": { "page": 1, "per_page": 50, "total": 1, "total_pages": 1 }
 }
 ```
 
@@ -524,7 +535,8 @@ Requires role `ticketing` or `organizer` belonging to the event's organizer, or 
 
 ### `GET /api/v1/ticketing/events`
 
-Upcoming/ongoing events for the caller's organizer. Admin sees all.
+Upcoming/ongoing events for the caller's organizer (includes events that ended within the last day,
+max 200). Admin sees all.
 
 ### `GET /api/v1/ticketing/events/{id}/tickets`
 
@@ -567,7 +579,9 @@ Online scan:
 { "qr_token": "<ticket-id>:<hmac>", "device_id": "pixel-7-gate-a" }
 ```
 
-Always returns `200` with the scan row, including denials:
+For an authenticated, valid event request, returns `200` with the scan row, including ticket denials.
+Auth, validation, unknown-event, and body errors still return their normal 4xx status before a scan is
+recorded:
 
 ```json
 {
@@ -610,8 +624,9 @@ Offline batch sync, max **200** per request:
   - an online check-in of an already-attended ticket → `already_used`;
   - an earlier scan arriving late may update `scanned_at` and is recorded as `accepted`;
   - cancelled tickets/unknown tickets/event mismatch → `invalid`;
-  - stale authentic code → `expired`.
-- `client_scan_id` is unique; replaying it returns the original row.
+  - an authentic code up to 10 minutes stale → `expired`; older codes → `invalid`;
+- `client_scan_id` is unique; replaying it for the same event returns the original row. Reusing another
+  event's `client_scan_id` returns `409 conflict` without exposing the other scan row.
 - Timestamps more than 7 days old or more than 5 minutes in the future are replaced with server time.
 
 Response:
@@ -641,7 +656,7 @@ Latest 200 users, optional filters.
 
 ### `GET /api/v1/admin/organizers`
 
-All organizers.
+Latest 200 organizers (system organizer first, then name).
 
 ### `POST /api/v1/admin/organizers`
 

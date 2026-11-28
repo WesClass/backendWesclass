@@ -83,7 +83,11 @@ Content-Type: application/json
 ```
 
 The backend verifies it against Google’s public JWKS, checks `aud`/`iss` against
-`FIREBASE_PROJECT_ID`, then returns a WesClass JWT.
+`FIREBASE_PROJECT_ID`, requires `email_verified: true`, then returns a WesClass JWT.
+
+Seeded demo rows have placeholder `firebase_uid` values starting with `dev-`. On the first real Firebase
+login with the same verified email, the backend adopts that row and replaces the placeholder UID. An
+account already linked to a non-placeholder Firebase UID cannot be taken over by email match (409).
 
 ## 4. Create the FCM service account
 

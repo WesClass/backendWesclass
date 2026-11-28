@@ -267,6 +267,11 @@ async fn process_scan(
             .fetch_optional(&mut **tx)
             .await?
     {
+        if existing.event_id != event.id {
+            return Err(AppError::conflict(
+                "client_scan_id is already used by another event",
+            ));
+        }
         return Ok(existing);
     }
 
@@ -377,13 +382,14 @@ async fn process_scan(
 
     match insert {
         Some(scan) => Ok(scan),
-        None => {
-            sqlx::query_as::<_, TicketScan>("SELECT * FROM ticket_scans WHERE client_scan_id = $1")
-                .bind(client_scan_id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(Into::into)
-        }
+        None => sqlx::query_as::<_, TicketScan>(
+            "SELECT * FROM ticket_scans WHERE client_scan_id = $1 AND event_id = $2",
+        )
+        .bind(client_scan_id)
+        .bind(event.id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::conflict("client_scan_id is already used by another event")),
     }
 }
 
@@ -416,6 +422,6 @@ fn normalize_device_id(device_id: Option<&str>) -> String {
     device_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.chars().take(128).collect())
+        .map(|value| value.replace('\0', "").chars().take(128).collect())
         .unwrap_or_else(|| "unknown-device".to_string())
 }

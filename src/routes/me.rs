@@ -8,7 +8,7 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{DeviceTokenView, Notification, Organizer, User};
-use crate::routes::helpers::fetch_organizer;
+use crate::routes::helpers::{ensure_no_nul, fetch_organizer};
 use crate::services::notifications;
 use crate::state::AppState;
 
@@ -66,6 +66,7 @@ async fn update_me(
     let name = match request.name {
         Some(name) => {
             let name = name.trim();
+            ensure_no_nul(name, "name")?;
             if name.is_empty() || name.chars().count() > 120 {
                 return Err(AppError::validation(
                     "name must be between 1 and 120 characters",
@@ -76,6 +77,14 @@ async fn update_me(
         None => None,
     };
     let photo_url = request.photo_url.map(|url| url.trim().to_string());
+    if let Some(url) = photo_url.as_deref() {
+        ensure_no_nul(url, "photo_url")?;
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(AppError::validation(
+                "photo_url must be an http(s) URL or an empty string",
+            ));
+        }
+    }
 
     let updated = sqlx::query_as::<_, User>(
         r#"
@@ -112,6 +121,7 @@ async fn register_device_token(
     ApiJson(request): ApiJson<DeviceTokenRequest>,
 ) -> ApiResult<Json<DeviceTokenView>> {
     let fcm_token = request.fcm_token.trim();
+    ensure_no_nul(fcm_token, "fcm_token")?;
     if fcm_token.is_empty() || fcm_token.chars().count() > 4_096 {
         return Err(AppError::validation("A valid fcm_token is required"));
     }
@@ -130,17 +140,22 @@ async fn register_device_token(
         INSERT INTO device_tokens (user_id, fcm_token, platform)
         VALUES ($1, $2, $3)
         ON CONFLICT (fcm_token) DO UPDATE SET
-            user_id = EXCLUDED.user_id,
             platform = EXCLUDED.platform,
             updated_at = now()
+        WHERE device_tokens.user_id = EXCLUDED.user_id
         RETURNING id, platform, created_at, updated_at
         "#,
     )
     .bind(user.id)
     .bind(fcm_token)
     .bind(platform)
-    .fetch_one(&state.db)
-    .await?;
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| {
+        AppError::conflict(
+            "This device token is already registered to another account; unregister it first",
+        )
+    })?;
     Ok(Json(view))
 }
 
@@ -155,8 +170,10 @@ async fn delete_device_token(
     CurrentUser(user): CurrentUser,
     ApiJson(request): ApiJson<DeleteDeviceTokenRequest>,
 ) -> ApiResult<StatusCode> {
+    let fcm_token = request.fcm_token.trim();
+    ensure_no_nul(fcm_token, "fcm_token")?;
     sqlx::query("DELETE FROM device_tokens WHERE fcm_token = $1 AND user_id = $2")
-        .bind(request.fcm_token.trim())
+        .bind(fcm_token)
         .bind(user.id)
         .execute(&state.db)
         .await?;

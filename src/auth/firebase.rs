@@ -23,6 +23,7 @@ pub struct FirebaseIdentity {
 struct FirebaseClaims {
     sub: String,
     email: Option<String>,
+    email_verified: Option<bool>,
     name: Option<String>,
     picture: Option<String>,
 }
@@ -82,6 +83,11 @@ impl FirebaseVerifier {
 
         if claims.sub.trim().is_empty() {
             return Err(AppError::unauthorized("Firebase token has no subject"));
+        }
+        if claims.email_verified != Some(true) {
+            return Err(AppError::unauthorized(
+                "Firebase account email address is not verified",
+            ));
         }
         let email = claims
             .email

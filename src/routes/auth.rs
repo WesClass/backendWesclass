@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::error::{ApiResult, AppError};
 use crate::extract::ApiJson;
 use crate::models::{User, UserRole};
+use crate::routes::helpers::ensure_no_nul;
 use crate::state::AppState;
 
 const DEV_ORGANIZER_NAME: &str = "WesClass Dev Organizer";
@@ -46,13 +47,15 @@ async fn exchange_firebase(
     ApiJson(request): ApiJson<FirebaseLoginRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
     let identity = state.firebase.verify(request.id_token.trim()).await?;
+    ensure_no_nul(&identity.email, "email")?;
+    ensure_no_nul(&identity.display_name, "name")?;
 
-    let user = if let Some(existing) =
-        sqlx::query_as::<_, User>("SELECT * FROM users WHERE firebase_uid = $1")
-            .bind(&identity.uid)
-            .fetch_optional(&state.db)
-            .await?
-    {
+    let existing_by_uid = sqlx::query_as::<_, User>("SELECT * FROM users WHERE firebase_uid = $1")
+        .bind(&identity.uid)
+        .fetch_optional(&state.db)
+        .await?;
+
+    let user = if let Some(existing) = existing_by_uid {
         sqlx::query_as::<_, User>(
             r#"
             UPDATE users
@@ -86,7 +89,14 @@ async fn exchange_firebase(
         .fetch_optional(&state.db)
         .await?
     {
-        // Demo/seed rows may have placeholder firebase_uids. Adopt the real UID on first login.
+        // Only demo/seed rows with placeholder UIDs may be adopted. A real account
+        // already linked to another Firebase UID must not be taken over by email match.
+        if !existing.firebase_uid.starts_with("dev-") {
+            return Err(AppError::conflict(
+                "This email is already linked to another Firebase account",
+            ));
+        }
+
         sqlx::query_as::<_, User>(
             r#"
             UPDATE users
@@ -96,11 +106,11 @@ async fn exchange_firebase(
                 last_login_at = now(),
                 is_active = TRUE,
                 role = CASE
-                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN 'admin'
+                    WHEN role = 'attendee' AND users.email = ANY($5::text[]) THEN 'admin'
                     ELSE role
                 END,
                 organizer_id = CASE
-                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN NULL
+                    WHEN role = 'attendee' AND users.email = ANY($5::text[]) THEN NULL
                     ELSE organizer_id
                 END,
                 updated_at = now()
@@ -148,6 +158,7 @@ async fn dev_login(
     }
 
     let email = request.email.trim().to_ascii_lowercase();
+    ensure_no_nul(&email, "email")?;
     if !email.contains('@') || email.len() > 320 {
         return Err(AppError::validation("A valid email is required"));
     }
@@ -171,6 +182,7 @@ async fn dev_login(
                 .unwrap_or("SeoRoute User")
                 .to_string()
         });
+    ensure_no_nul(&name, "name")?;
     if name.chars().count() > 120 {
         return Err(AppError::validation("name must be at most 120 characters"));
     }

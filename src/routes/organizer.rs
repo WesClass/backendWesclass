@@ -32,6 +32,16 @@ pub fn router() -> axum::Router<AppState> {
         .route("/organizer/staff/{user_id}", delete(remove_staff))
 }
 
+fn require_event_manager(user: &User) -> ApiResult<()> {
+    if matches!(user.role, UserRole::Organizer | UserRole::Admin) {
+        Ok(())
+    } else {
+        Err(AppError::forbidden(
+            "Only event organizers can access this resource",
+        ))
+    }
+}
+
 fn organizer_scope(user: &User) -> ApiResult<Uuid> {
     if user.role != UserRole::Organizer {
         return Err(AppError::forbidden(
@@ -369,6 +379,7 @@ async fn get_event(
     CurrentUser(user): CurrentUser,
     ApiPath(event_id): ApiPath<Uuid>,
 ) -> ApiResult<Json<Event>> {
+    require_event_manager(&user)?;
     let event = load_owned_event(&state.db, &user, event_id).await?;
     Ok(Json(event))
 }
@@ -398,6 +409,7 @@ async fn update_event(
     ApiPath(event_id): ApiPath<Uuid>,
     ApiJson(input): ApiJson<EventUpdate>,
 ) -> ApiResult<Json<Event>> {
+    require_event_manager(&user)?;
     let mut tx = state.db.begin().await?;
     let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
     if matches!(event.status, EventStatus::Cancelled | EventStatus::Ended) {
@@ -529,6 +541,10 @@ async fn update_event(
         && (input.start_time.is_some()
             || input.end_time.is_some()
             || input.venue_name.is_some()
+            || input.district.is_some()
+            || input.latitude.is_some()
+            || input.longitude.is_some()
+            || input.is_outdoor.is_some()
             || input.title.is_some()
             || input.status == Some(EventStatus::Postponed));
 
@@ -604,8 +620,21 @@ async fn cancel_event(
     ApiPath(event_id): ApiPath<Uuid>,
     ApiJson(request): ApiJson<CancelRequest>,
 ) -> ApiResult<Json<Event>> {
+    require_event_manager(&user)?;
     let mut tx = state.db.begin().await?;
     let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Cancelled by organizer")
+        .to_string();
+    if reason.chars().count() > 500 {
+        return Err(AppError::validation(
+            "reason must be at most 500 characters",
+        ));
+    }
     if event.status == EventStatus::Cancelled {
         let current = crate::routes::helpers::fetch_event_tx(&mut tx, event.id)
             .await?
@@ -680,6 +709,7 @@ async fn list_attendees(
     ApiPath(event_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<AttendeeQuery>,
 ) -> ApiResult<Json<Page<AttendeeRow>>> {
+    require_event_manager(&user)?;
     let event = load_owned_event(&state.db, &user, event_id).await?;
     let (page, per_page) = pagination(query.page, query.per_page);
 
@@ -738,6 +768,7 @@ async fn list_staff(
         FROM users
         WHERE organizer_id = $1 AND role IN ('organizer', 'ticketing')
         ORDER BY role, name
+        LIMIT 200
         "#,
     )
     .bind(organizer_id)

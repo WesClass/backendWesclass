@@ -447,6 +447,123 @@ async fn role_guard_blocks_attendees_and_other_staff(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn huge_page_values_are_clamped(pool: PgPool) {
+    let router = app(test_state(pool));
+    let user = dev_login(&router, "huge-page@test.dev", "attendee").await;
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/me/tickets?page=9223372036854775807&per_page=100",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "tickets huge page: {body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 0);
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/events?page=9223372036854775807&per_page=100",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "events huge page: {body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn nul_inputs_are_rejected_and_device_tokens_cannot_be_stolen(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "organizer-nul@test.dev", "organizer").await;
+    let attendee_a = dev_login(&router, "nul-a@test.dev", "attendee").await;
+    let attendee_b = dev_login(&router, "nul-b@test.dev", "attendee").await;
+
+    let (status, body) = call(&router, "GET", "/api/v1/events?q=%00", None, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "q NUL: {body}");
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        "/api/v1/me",
+        Some(&attendee_a),
+        Some(json!({ "name": "bad\0name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "name NUL: {body}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/events",
+        Some(&organizer),
+        Some(json!({
+            "title": "bad\0title",
+            "category": "Test",
+            "start_time": (Utc::now() + Duration::days(1)).to_rfc3339(),
+            "end_time": (Utc::now() + Duration::days(1) + Duration::hours(1)).to_rfc3339(),
+            "venue_name": "Seoul Plaza",
+            "access_type": "free_open"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "title NUL: {body}"
+    );
+
+    let device_token = format!("device-token-{}", uuid::Uuid::new_v4());
+    let (status, first) = call(
+        &router,
+        "POST",
+        "/api/v1/me/device-tokens",
+        Some(&attendee_a),
+        Some(json!({ "fcm_token": device_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register token: {first}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/me/device-tokens",
+        Some(&attendee_b),
+        Some(json!({ "fcm_token": device_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "token takeover: {body}");
+
+    let (status, _) = call(
+        &router,
+        "DELETE",
+        "/api/v1/me/device-tokens",
+        Some(&attendee_a),
+        Some(json!({ "fcm_token": device_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(5)).await;
+    let event_id = event["id"].as_str().unwrap();
+    let (status, body) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/organizer/events/{event_id}"),
+        Some(&attendee_a),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "organizer event as attendee: {body}"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn firebase_login_reports_missing_configuration(pool: PgPool) {
     let router = app(test_state(pool));
     let (status, body) = call(

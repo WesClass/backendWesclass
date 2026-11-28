@@ -352,6 +352,7 @@ async fn get_dashboard(
         SELECT * FROM tickets
         WHERE user_id = $1 AND status = 'registered'
         ORDER BY booked_at DESC
+        LIMIT 100
         "#,
     )
     .bind(user.id)
@@ -360,7 +361,7 @@ async fn get_dashboard(
     let active_tickets = hydrate_tickets(&state.db, active).await?;
 
     let interests_sql = format!(
-        "{EVENT_SELECT} JOIN event_interests ei ON ei.event_id = e.id WHERE ei.user_id = $1 ORDER BY e.start_time"
+        "{EVENT_SELECT} JOIN event_interests ei ON ei.event_id = e.id WHERE ei.user_id = $1 ORDER BY e.start_time LIMIT 50"
     );
     let interests = sqlx::query_as::<_, Event>(&interests_sql)
         .bind(user.id)
@@ -392,7 +393,7 @@ async fn list_interests(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<Event>>> {
     let sql = format!(
-        "{EVENT_SELECT} JOIN event_interests ei ON ei.event_id = e.id WHERE ei.user_id = $1 ORDER BY e.start_time"
+        "{EVENT_SELECT} JOIN event_interests ei ON ei.event_id = e.id WHERE ei.user_id = $1 ORDER BY e.start_time LIMIT 200"
     );
     let events = sqlx::query_as::<_, Event>(&sql)
         .bind(user.id)

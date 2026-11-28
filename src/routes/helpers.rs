@@ -23,14 +23,16 @@ pub const EVENT_SELECT: &str = r#"
     JOIN organizers o ON o.id = e.organizer_id
 "#;
 
+const MAX_PAGE: i64 = 10_000;
+
 pub fn pagination(page: Option<i64>, per_page: Option<i64>) -> (i64, i64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = page.unwrap_or(1).clamp(1, MAX_PAGE);
     let per_page = per_page.unwrap_or(20).clamp(1, 100);
     (page, per_page)
 }
 
 pub fn offset(page: i64, per_page: i64) -> i64 {
-    (page - 1) * per_page
+    page.saturating_sub(1).saturating_mul(per_page)
 }
 
 pub fn parse_filter_datetime(value: &str, end_of_day: bool) -> ApiResult<DateTime<Utc>> {
@@ -67,8 +69,18 @@ pub fn parse_filter_datetime(value: &str, end_of_day: bool) -> ApiResult<DateTim
     )))
 }
 
+pub fn ensure_no_nul(value: &str, field: &str) -> ApiResult<()> {
+    if value.contains('\0') {
+        return Err(AppError::validation(format!(
+            "{field} must not contain NUL characters"
+        )));
+    }
+    Ok(())
+}
+
 pub fn trim_required(value: &str, field: &str, max_chars: usize) -> ApiResult<String> {
     let value = value.trim();
+    ensure_no_nul(value, field)?;
     if value.is_empty() {
         return Err(AppError::validation(format!("{field} is required")));
     }
@@ -82,9 +94,9 @@ pub fn trim_required(value: &str, field: &str, max_chars: usize) -> ApiResult<St
 
 pub fn trim_optional(value: Option<&str>) -> Option<String> {
     value
-        .map(str::trim)
+        .map(|value| value.replace('\0', ""))
+        .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 pub fn escape_like(value: &str) -> String {
@@ -215,6 +227,8 @@ mod tests {
         assert_eq!(pagination(Some(0), Some(999)), (1, 100));
         assert_eq!(pagination(None, None), (1, 20));
         assert_eq!(pagination(Some(3), Some(10)), (3, 10));
+        assert_eq!(pagination(Some(i64::MAX), Some(100)), (MAX_PAGE, 100));
         assert_eq!(offset(3, 10), 20);
+        assert_eq!(offset(MAX_PAGE, 100), (MAX_PAGE - 1) * 100);
     }
 }

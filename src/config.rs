@@ -92,7 +92,7 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let app_env = env_string("APP_ENV", "development");
         let jwt_secret = env_string("JWT_SECRET", DEFAULT_JWT_SECRET);
-        let dev_auth_enabled = env_bool("DEV_AUTH_ENABLED", app_env != "production")?;
+        let dev_auth_enabled = env_bool("DEV_AUTH_ENABLED", false)?;
 
         let bind_addr = env_string("BIND_ADDR", "0.0.0.0:8080")
             .parse::<SocketAddr>()

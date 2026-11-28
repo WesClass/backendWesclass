@@ -95,8 +95,9 @@ curl -X POST http://localhost:8080/api/v1/auth/dev \
 
 - `admin@seoroute.example` must be listed in `ADMIN_EMAILS` (already the default in `.env.example`).
 - For a new organizer/ticketing email, dev login creates a shared **WesClass Dev Organizer**.
-- Seeded rows have placeholder Firebase UIDs; dev login matches by email. Real Firebase login adopts the
-  real UID on first Google sign-in.
+- Seeded rows have placeholder Firebase UIDs starting with `dev-`; dev login matches by email. A real
+  Firebase login with a verified email adopts the placeholder UID on first sign-in. Accounts already
+  linked to another Firebase UID return `409`.
 
 ### Smoke test
 
@@ -122,7 +123,7 @@ Copy `.env.example` to `.env`. All variables are read from the environment.
 | `APP_ENV` | no | `development` | `production` enforces strong secrets |
 | `JWT_SECRET` | production | dev secret | HS256 session key, ≥ 32 chars |
 | `JWT_TTL_HOURS` | no | `24` | Session lifetime |
-| `DEV_AUTH_ENABLED` | no | `true` in dev | QA login; must be false in production |
+| `DEV_AUTH_ENABLED` | no | `false` | QA login; `.env.example` enables it locally; must be false in production |
 | `ADMIN_EMAILS` | no | — | Comma-separated; auto-admin on Firebase login / allowed for dev admin |
 | `FIREBASE_PROJECT_ID` | for Google auth | — | Firebase audience/issuer validation; falls back to the FCM service-account project |
 | `QR_PERIOD_SECS` | no | `15` | Dynamic QR rotation period (app must match) |

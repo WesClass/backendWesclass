@@ -8,6 +8,11 @@ use uuid::Uuid;
 
 pub const QR_ALGORITHM: &str = "HMAC-SHA256";
 
+/// Accept authentic codes up to ~10 minutes stale so the gate can say "expired"
+/// instead of "invalid" when someone shows an old screenshot.
+const EXPIRED_LOOKBACK_WINDOWS: i64 = 40;
+const EXPIRED_LOOKAHEAD_WINDOWS: i64 = 10;
+
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +77,7 @@ pub fn verify_token(
     }
     // Distinguish a stale-but-authentic code from a forged one so the gate UI
     // can tell the attendee to refresh their QR instead of suspecting fraud.
-    for counter in (current - 10)..=(current + 10) {
+    for counter in (current - EXPIRED_LOOKBACK_WINDOWS)..=(current + EXPIRED_LOOKAHEAD_WINDOWS) {
         if code_matches(secret, counter, &provided) {
             return QrCheck::Expired;
         }
@@ -164,6 +169,19 @@ mod tests {
         let now = Utc::now();
         let token = token_for(ticket_id, &secret, now, PERIOD);
         let later = now + chrono::Duration::seconds(PERIOD * 5);
+        assert_eq!(
+            verify_token(&token, ticket_id, &secret, later, PERIOD),
+            QrCheck::Expired
+        );
+    }
+
+    #[test]
+    fn stale_twenty_windows_is_expired() {
+        let secret = generate_ticket_secret();
+        let ticket_id = Uuid::new_v4();
+        let now = Utc::now();
+        let token = token_for(ticket_id, &secret, now, PERIOD);
+        let later = now + chrono::Duration::seconds(PERIOD * 20);
         assert_eq!(
             verify_token(&token, ticket_id, &secret, later, PERIOD),
             QrCheck::Expired
