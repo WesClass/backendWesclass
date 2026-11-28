@@ -679,7 +679,17 @@ Counts for users, organizers, published events, active/attended tickets, interes
 ## Health
 
 - `GET /health` — process liveness.
-- `GET /ready` — verifies `SELECT 1` against PostgreSQL.
+- `GET /ready` — verifies PostgreSQL and reports integration configuration:
+
+```json
+{
+  "status": "ready",
+  "database": true,
+  "firebase_auth_configured": true,
+  "fcm_configured": false,
+  "version": "0.1.0"
+}
+```
 
 ---
 

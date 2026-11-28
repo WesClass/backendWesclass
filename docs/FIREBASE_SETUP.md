@@ -1,0 +1,187 @@
+# Firebase Setup
+
+Firebase is used for two independent things:
+
+| Feature | What it does | Backend config |
+| --- | --- | --- |
+| **Firebase Authentication** | Android gets a Google ID token; backend verifies it and issues a WesClass/SeoRoute JWT | `FIREBASE_PROJECT_ID` |
+| **Firebase Cloud Messaging (FCM)** | Backend sends push notifications to Android devices | service-account JSON (`FCM_SERVICE_ACCOUNT_PATH`) |
+
+You can enable Authentication without FCM. Without FCM, notifications are still stored in the in-app
+inbox (`/api/v1/me/notifications`); only push delivery is disabled.
+
+---
+
+## 1. Create the Firebase project
+
+1. Open <https://console.firebase.google.com/>.
+2. **Add project** → choose a name (e.g. `seoroute`) → create.
+3. Note the **Project ID** (not necessarily the display name). It looks like `seoroute-1a2b3`.
+   This becomes `FIREBASE_PROJECT_ID`.
+
+## 2. Add the Android app
+
+1. In the project, click the Android icon → **Add app**.
+2. Enter the Android package name used by the app (for example `com.wesclass.seoroute`).
+   It must match the `applicationId` in the Android `build.gradle`.
+3. Download **`google-services.json`** and give it to the Android team. It belongs in the Android
+   `app/` module; it is not needed by the backend.
+4. The Android project needs the Google Services Gradle plugin and Firebase SDK dependencies. Follow
+   the setup wizard.
+
+## 3. Enable Google Sign-In
+
+1. Firebase Console → **Authentication** → **Get started**.
+2. **Sign-in method** → **Google** → enable.
+3. Set a project support email.
+4. Add the Android app’s **SHA-1** and **SHA-256** fingerprints:
+   - Firebase Console → Project settings → Your apps → Android app → **Add fingerprint**.
+   - Get debug fingerprints with:
+     ```bash
+     keytool -list -v -keystore ~/.android/debug.keystore \
+       -alias androiddebugkey -storepass android -keypass android
+     ```
+   - Add the release keystore fingerprints too before the demo.
+5. Make sure the Android app uses the Firebase `GoogleAuthProvider` / Credential Manager flow and
+   obtains an **ID token**, not just an access token.
+
+The Android client sends the ID token to:
+
+```http
+POST /api/v1/auth/sync
+Content-Type: application/json
+
+{ "id_token": "<firebase-id-token>" }
+```
+
+The backend verifies it against Google’s public JWKS, checks `aud`/`iss` against
+`FIREBASE_PROJECT_ID`, then returns a WesClass JWT.
+
+## 4. Create the FCM service account
+
+Only needed if you want push notifications.
+
+1. Firebase Console → **Project settings** (gear) → **Service accounts**.
+2. Click **Generate new private key** → confirm.
+3. A `.json` file downloads. It contains `project_id`, `client_email`, and `private_key`.
+4. Move it outside the repository or into the ignored `secrets/` directory:
+
+```bash
+mkdir -p secrets
+mv ~/Downloads/seoroute-firebase-adminsdk-xxxxx.json \
+  secrets/firebase-service-account.json
+```
+
+`secrets/` is in `.gitignore`. Never commit this file or paste its private key into chat.
+
+### Configure the backend
+
+Preferred `.env`:
+
+```env
+FIREBASE_PROJECT_ID=seoroute-1a2b3
+FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json
+```
+
+If the service account is configured and `FIREBASE_PROJECT_ID` is omitted, the backend uses the
+service account’s `project_id` for token verification too.
+
+Alternative: set the three legacy values:
+
+```env
+FCM_PROJECT_ID=seoroute-1a2b3
+FCM_CLIENT_EMAIL=firebase-adminsdk-xxxxx@seoroute-1a2b3.iam.gserviceaccount.com
+FCM_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+```
+
+`FCM_SERVICE_ACCOUNT_JSON` is also supported for platforms that inject secrets as a single JSON
+string, but a file path is safer.
+
+### Docker Compose
+
+`compose.yaml` mounts `./secrets` into the API container at `/app/secrets` and passes
+`FCM_SERVICE_ACCOUNT_PATH` through. Use:
+
+```env
+FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json
+```
+
+## 5. Verify backend configuration
+
+Start the backend and call:
+
+```bash
+curl http://localhost:8080/ready
+```
+
+Expected when everything is configured:
+
+```json
+{
+  "status": "ready",
+  "database": true,
+  "firebase_auth_configured": true,
+  "fcm_configured": true,
+  "version": "0.1.0"
+}
+```
+
+`firebase_auth_configured` is true when `FIREBASE_PROJECT_ID` (or the FCM service account’s project)
+is set. `fcm_configured` is true when a complete service account is loaded.
+
+## 6. Android integration checklist
+
+### Authentication
+
+- [ ] `google-services.json` is in the Android `app/` module.
+- [ ] Google sign-in is enabled in Firebase Authentication.
+- [ ] Debug and release SHA-1/SHA-256 fingerprints are registered.
+- [ ] The app obtains the Firebase **ID token**:
+
+```kotlin
+FirebaseAuth.getInstance().currentUser
+    ?.getIdToken(true)
+    ?.addOnSuccessListener { result ->
+        // POST result.token to /api/v1/auth/sync
+    }
+```
+
+- [ ] Store the returned WesClass JWT and send it as `Authorization: Bearer <jwt>`.
+- [ ] Verify a new user appears in the `users` table with role `attendee`.
+
+### Push notifications
+
+- [ ] Firebase Cloud Messaging is enabled (it is by default).
+- [ ] The app obtains the FCM registration token:
+
+```kotlin
+FirebaseMessaging.getInstance().token.addOnSuccessListener { fcmToken ->
+    // POST /api/v1/me/device-tokens { "fcm_token": fcmToken, "platform": "android" }
+}
+```
+
+- [ ] The backend has the service account configured (`fcm_configured: true`).
+- [ ] Create/cancel a booking and confirm the push arrives.
+- [ ] If no push arrives, check the inbox endpoint first; the notification row should exist even if
+      push delivery failed.
+
+## 7. Common errors
+
+| Symptom | Likely cause |
+| --- | --- |
+| `/auth/sync` returns `503 service_unavailable` | `FIREBASE_PROJECT_ID` is not configured |
+| `/auth/sync` returns `401` | Wrong project ID, expired token, or wrong Firebase project |
+| Google sign-in fails on Android | Missing SHA fingerprint or Google provider not enabled |
+| FCM push returns 401/403 | Service account key is wrong/revoked, or FCM API unavailable |
+| FCM push 404 / `Unregistered` | Device token is stale; app should re-register |
+| FCM private key parse error | Use `FCM_SERVICE_ACCOUNT_PATH` instead of manually escaping PEM |
+| Notifications appear in app but no push | FCM not configured, no device token, or push failed (best effort) |
+
+## Security notes
+
+- The service-account JSON is a secret with admin messaging permissions. Keep it out of git,
+  Docker images, screenshots, and chat.
+- Rotate the key immediately if it leaks: Firebase Console → Service accounts → delete the old key
+  and generate a new one.
+- `DEV_AUTH_ENABLED` must be `false` in production.
+- `FIREBASE_PROJECT_ID` is not secret; it identifies the project whose ID tokens are accepted.

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 pub const DEFAULT_JWT_SECRET: &str = "dev-only-insecure-jwt-secret-change-me";
 
@@ -11,6 +12,59 @@ pub struct FcmConfig {
     pub project_id: String,
     pub client_email: String,
     pub private_key: String,
+}
+
+impl FcmConfig {
+    fn from_env() -> Result<Option<Self>> {
+        // Preferred: point at the service-account JSON downloaded from Firebase.
+        if let Some(path) = optional_env("FCM_SERVICE_ACCOUNT_PATH") {
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("could not read FCM_SERVICE_ACCOUNT_PATH at {path:?}"))?;
+            return Ok(Some(Self::from_json(&contents)?));
+        }
+        if let Some(raw) = optional_env("FCM_SERVICE_ACCOUNT_JSON") {
+            return Ok(Some(Self::from_json(&raw)?));
+        }
+
+        let project_id = optional_env("FCM_PROJECT_ID");
+        let client_email = optional_env("FCM_CLIENT_EMAIL");
+        let private_key = optional_env("FCM_PRIVATE_KEY");
+        match (project_id, client_email, private_key) {
+            (None, None, None) => Ok(None),
+            (Some(project_id), Some(client_email), Some(private_key)) => Ok(Some(Self {
+                project_id,
+                client_email,
+                // Env files commonly store the PEM with literal backslash-n sequences.
+                private_key: private_key.replace("\\n", "\n"),
+            })),
+            _ => bail!(
+                "FCM is partially configured: use FCM_SERVICE_ACCOUNT_PATH, or set FCM_PROJECT_ID, FCM_CLIENT_EMAIL and FCM_PRIVATE_KEY together"
+            ),
+        }
+    }
+
+    fn from_json(raw: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct ServiceAccount {
+            project_id: String,
+            client_email: String,
+            private_key: String,
+        }
+
+        let account: ServiceAccount =
+            serde_json::from_str(raw).context("FCM service account is not valid JSON")?;
+        if account.project_id.trim().is_empty()
+            || account.client_email.trim().is_empty()
+            || account.private_key.trim().is_empty()
+        {
+            bail!("FCM service account JSON is missing project_id, client_email or private_key");
+        }
+        Ok(Self {
+            project_id: account.project_id.trim().to_string(),
+            client_email: account.client_email.trim().to_string(),
+            private_key: account.private_key.replace("\\n", "\n"),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,21 +112,11 @@ impl Config {
             }
         };
 
-        let fcm_project_id = optional_env("FCM_PROJECT_ID");
-        let fcm_client_email = optional_env("FCM_CLIENT_EMAIL");
-        let fcm_private_key = optional_env("FCM_PRIVATE_KEY");
-        let fcm = match (fcm_project_id, fcm_client_email, fcm_private_key) {
-            (None, None, None) => None,
-            (Some(project_id), Some(client_email), Some(private_key)) => Some(FcmConfig {
-                project_id,
-                client_email,
-                // Env files commonly store the PEM with literal \n sequences.
-                private_key: private_key.replace("\\n", "\n"),
-            }),
-            _ => bail!(
-                "FCM is partially configured: set FCM_PROJECT_ID, FCM_CLIENT_EMAIL and FCM_PRIVATE_KEY together"
-            ),
-        };
+        let fcm = FcmConfig::from_env()?;
+        // A configured Firebase service account also tells us the project ID used to
+        // validate Google/Firebase ID tokens.
+        let firebase_project_id = optional_env("FIREBASE_PROJECT_ID")
+            .or_else(|| fcm.as_ref().map(|config| config.project_id.clone()));
 
         let config = Self {
             app_env,
@@ -86,7 +130,7 @@ impl Config {
             dev_auth_enabled,
             admin_emails,
             cors_origins,
-            firebase_project_id: optional_env("FIREBASE_PROJECT_ID"),
+            firebase_project_id,
             seoul_api_key: optional_env("SEOUL_OPEN_API_KEY"),
             seoul_api_base: env_string("SEOUL_API_BASE", "http://openapi.seoul.go.kr:8088"),
             open_meteo_base: env_string("OPEN_METEO_BASE", "https://api.open-meteo.com"),
@@ -209,5 +253,28 @@ mod tests {
     #[test]
     fn test_config_is_not_production() {
         assert!(!Config::for_test().is_production());
+    }
+
+    #[test]
+    fn parses_firebase_service_account_json() {
+        let raw = r#"{
+            "type": "service_account",
+            "project_id": "seoroute-demo",
+            "client_email": "firebase-adminsdk@seoroute-demo.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n"
+        }"#;
+        let fcm = FcmConfig::from_json(raw).unwrap();
+        assert_eq!(fcm.project_id, "seoroute-demo");
+        assert_eq!(
+            fcm.client_email,
+            "firebase-adminsdk@seoroute-demo.iam.gserviceaccount.com"
+        );
+        assert!(fcm.private_key.contains('\n'));
+    }
+
+    #[test]
+    fn rejects_incomplete_service_account_json() {
+        let raw = r#"{"project_id":"seoroute-demo"}"#;
+        assert!(FcmConfig::from_json(raw).is_err());
     }
 }

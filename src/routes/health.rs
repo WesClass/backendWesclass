@@ -25,6 +25,8 @@ async fn ready(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "status": "ready",
         "database": database == 1,
+        "firebase_auth_configured": state.config.firebase_project_id.is_some(),
+        "fcm_configured": state.fcm.is_some(),
         "version": env!("CARGO_PKG_VERSION"),
     })))
 }

@@ -1,6 +1,9 @@
 /target
 **/*.rs.bk
 .env
+secrets/
+*-service-account.json
+firebase-service-account.json
 .env.*
 !.env.example
 *.log

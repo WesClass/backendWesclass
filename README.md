@@ -12,6 +12,7 @@ additive migration is `20261128000001_ops.sql`, an internal `sync_runs` audit ta
 
 - Implementation plan: [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md)
 - Android/API contract: [`docs/API.md`](docs/API.md)
+- Firebase setup: [`docs/FIREBASE_SETUP.md`](docs/FIREBASE_SETUP.md)
 - End-to-end smoke test: [`scripts/smoke.sh`](scripts/smoke.sh)
 - Database rule tests: [`scripts/db_rules_test.sql`](scripts/db_rules_test.sql)
 
@@ -123,7 +124,7 @@ Copy `.env.example` to `.env`. All variables are read from the environment.
 | `JWT_TTL_HOURS` | no | `24` | Session lifetime |
 | `DEV_AUTH_ENABLED` | no | `true` in dev | QA login; must be false in production |
 | `ADMIN_EMAILS` | no | — | Comma-separated; auto-admin on Firebase login / allowed for dev admin |
-| `FIREBASE_PROJECT_ID` | for Google auth | — | Firebase audience/issuer validation |
+| `FIREBASE_PROJECT_ID` | for Google auth | — | Firebase audience/issuer validation; falls back to the FCM service-account project |
 | `QR_PERIOD_SECS` | no | `15` | Dynamic QR rotation period (app must match) |
 | `SEOUL_OPEN_API_KEY` | for ingestion | — | Seoul Open Data Plaza key for the `culturalEventInfo` dataset (`OA-23041`); sync disabled if empty |
 | `SEOUL_API_BASE` | no | `http://openapi.seoul.go.kr:8088` | |
@@ -132,9 +133,11 @@ Copy `.env.example` to `.env`. All variables are read from the environment.
 | `SEOUL_SYNC_INTERVAL_SECS` | no | `21600` | 6 h |
 | `WEATHER_REFRESH_INTERVAL_SECS` | no | `1800` | 30 min |
 | `CORS_ORIGINS` | no | `*` | Comma-separated origins |
-| `FCM_PROJECT_ID` | optional | — | Push notifications |
-| `FCM_CLIENT_EMAIL` | optional | — | Service-account email |
-| `FCM_PRIVATE_KEY` | optional | — | Service-account PEM (literal `\n` accepted) |
+| `FCM_SERVICE_ACCOUNT_PATH` | optional | — | Path to the Firebase service-account JSON (recommended) |
+| `FCM_SERVICE_ACCOUNT_JSON` | optional | — | Raw service-account JSON (alternative) |
+| `FCM_PROJECT_ID` | optional | — | Legacy FCM project ID |
+| `FCM_CLIENT_EMAIL` | optional | — | Legacy service-account email |
+| `FCM_PRIVATE_KEY` | optional | — | Legacy service-account PEM (literal `\n` accepted) |
 | `LOG_FORMAT` | no | `pretty` | `json` for production log collectors |
 
 `APP_ENV=production` refuses the default JWT secret and `DEV_AUTH_ENABLED=true`.
@@ -152,6 +155,20 @@ The key is free from <https://data.seoul.go.kr/> (Open API → 인증키 신청)
 `SEOUL_OPEN_API_KEY`; `.env` is gitignored. A full sync imports all pages and keeps only events that
 have not ended more than 30 days ago. The importer uses the `cultcode` query parameter in
 `HMPG_ADDR` as `external_id` when available, falling back to a hash of title/date/place/organizer.
+
+---
+
+## Firebase
+
+See [`docs/FIREBASE_SETUP.md`](docs/FIREBASE_SETUP.md) for the full walkthrough. The short version:
+
+- Google login needs only `FIREBASE_PROJECT_ID`.
+- Push notifications need a Firebase service-account JSON:
+  ```env
+  FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json
+  ```
+  `secrets/` is gitignored.
+- Check `/ready`: `firebase_auth_configured` and `fcm_configured` should both be `true` when set up.
 
 ---
 
@@ -279,7 +296,8 @@ docs/                     implementation plan + API contract
 ### Production checklist
 
 1. Set `APP_ENV=production`, strong `JWT_SECRET`, `DEV_AUTH_ENABLED=false`.
-2. Set `FIREBASE_PROJECT_ID` and test Google login on a physical Android device.
+2. Set `FIREBASE_PROJECT_ID` / `FCM_SERVICE_ACCOUNT_PATH` and test Google login + push on a physical
+   Android device.
 3. Set `SEOUL_OPEN_API_KEY`; verify `/admin/sync/seoul` and `/admin/sync-runs`.
 4. Register the FCM service-account credentials and test cancellation/weather pushes.
 5. Set `CORS_ORIGINS` to the actual origins (or leave `*` only for local).

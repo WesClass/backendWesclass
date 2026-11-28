@@ -6,3 +6,6 @@ target/
 *.log
 docs/
 tests/
+secrets/
+*.serviceAccount.json
+*-service-account.json
