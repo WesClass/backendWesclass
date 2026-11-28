@@ -22,7 +22,10 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
 | Android config file | `firebase/google-services.json` (gitignored; copy to the Android app module) |
 | Backend env | `FIREBASE_PROJECT_ID=mobdevfinpro`, `FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json` |
 | FCM service account | configured and verified (invalid test token was rejected/deleted) |
-| Pending | Android SHA-1/SHA-256 registration; regenerate `google-services.json` afterward |
+| Android debug SHA-1 | `1B:39:9D:5E:66:B7:86:48:2F:EE:58:F9:DA:21:7F:37:54:F9:1D:21` |
+| Android debug SHA-256 | `7C:92:F2:75:31:1A:87:ED:E1:05:04:C3:8B:54:58:9A:3B:C5:76:AE:5D:25:E1:FD:3C:36:70:92:E2:D2:9E:0E` |
+| `google-services.json` | regenerated with OAuth clients after SHA registration |
+| Pending | release keystore SHA-1/SHA-256 before the demo |
 
 ---
 
