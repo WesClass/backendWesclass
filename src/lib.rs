@@ -29,9 +29,9 @@ pub fn app(state: AppState) -> Router {
         .nest("/api/v1", routes::api_router())
         .layer(cors)
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(envelope_routing_errors))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(middleware::from_fn(envelope_routing_errors))
         .with_state(state)
 }
 
@@ -54,8 +54,15 @@ async fn envelope_routing_errors(request: Request, next: Next) -> Response {
     } else {
         ("not_found", "Route not found")
     };
+    let (mut parts, _) = response.into_parts();
     let body = json!({ "error": { "code": code, "message": message } });
-    (status, axum::Json(body)).into_response()
+    let mut replacement = axum::Json(body).into_response();
+    parts
+        .headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    *replacement.headers_mut() = parts.headers;
+    *replacement.status_mut() = status;
+    replacement
 }
 
 fn cors_layer(state: &AppState) -> CorsLayer {

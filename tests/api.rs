@@ -647,6 +647,75 @@ async fn unknown_routes_and_methods_use_the_error_envelope(pool: PgPool) {
     let (status, body) = call(&router, "GET", "/nope", None, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "not_found");
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        response
+            .headers()
+            .get("allow")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .contains("GET")
+    );
+    assert!(response.headers().contains_key("x-request-id"));
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().contains_key("x-request-id"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn query_filters_are_length_bounded(pool: PgPool) {
+    let router = app(test_state(pool));
+
+    for (field, limit) in [("q", 200_usize), ("district", 80), ("category", 80)] {
+        let at_limit = "x".repeat(limit);
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/events?{field}={at_limit}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{field} at limit: {body}");
+
+        let over_limit = "x".repeat(limit + 1);
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/events?{field}={over_limit}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field} over limit: {body}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -13,7 +13,7 @@ use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiPath, ApiQuery};
 use crate::models::{AccessType, Event, EventStatus, Page};
 use crate::routes::helpers::{
-    EVENT_SELECT, ensure_no_nul, escape_like, fetch_event, offset, pagination,
+    EVENT_SELECT, ensure_max_len, ensure_no_nul, escape_like, fetch_event, offset, pagination,
     parse_filter_datetime,
 };
 use crate::state::AppState;
@@ -58,6 +58,9 @@ async fn list_events(
     if let Some(category) = query.category.as_deref() {
         ensure_no_nul(category, "category")?;
     }
+    ensure_max_len(query.q.as_deref(), "q", 200)?;
+    ensure_max_len(query.district.as_deref(), "district", 80)?;
+    ensure_max_len(query.category.as_deref(), "category", 80)?;
     let from = query
         .from
         .as_deref()

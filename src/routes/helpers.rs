@@ -69,6 +69,17 @@ pub fn parse_filter_datetime(value: &str, end_of_day: bool) -> ApiResult<DateTim
     )))
 }
 
+pub fn ensure_max_len(value: Option<&str>, field: &str, max_chars: usize) -> ApiResult<()> {
+    if let Some(value) = value
+        && value.chars().count() > max_chars
+    {
+        return Err(AppError::validation(format!(
+            "{field} must be at most {max_chars} characters"
+        )));
+    }
+    Ok(())
+}
+
 pub fn ensure_no_nul(value: &str, field: &str) -> ApiResult<()> {
     if value.contains('\0') {
         return Err(AppError::validation(format!(
