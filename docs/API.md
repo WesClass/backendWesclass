@@ -20,8 +20,10 @@ Content-Type: application/json
 { "id_token": "<firebase-id-token>" }
 ```
 
-`/api/v1/auth/firebase` is an alias. The backend verifies the token against Google's JWKS and upserts the
-user by `firebase_uid` (or adopts the UID for a seeded email on first real login).
+`/api/v1/auth/firebase` is an alias. The backend verifies the token against Google's JWKS, requires a
+verified email, and upserts the user by `firebase_uid`. A seeded demo row whose placeholder UID starts
+with `dev-` is adopted on first real login; an account already linked to a real Firebase UID returns
+`409` rather than being taken over by email match.
 
 ### Dev login (QA only, `DEV_AUTH_ENABLED=true`; disabled by default)
 
@@ -65,6 +67,9 @@ Content-Type: application/json
 }
 ```
 
+All handled errors use this envelope, including unknown routes (`404`) and unsupported methods (`405`).
+`405` responses keep the standard `Allow` header.
+
 Send `Authorization: Bearer <access_token>` on authenticated requests. Roles are re-read from PostgreSQL
 on every request.
 
@@ -80,8 +85,8 @@ on every request.
 }
 ```
 
-Codes: `bad_request`, `validation_error`, `unauthorized`, `forbidden`, `not_found`, `conflict`,
-`internal_error`, `service_unavailable`. `details` is optional.
+Codes: `bad_request`, `validation_error`, `unauthorized`, `forbidden`, `not_found`,
+`method_not_allowed`, `conflict`, `internal_error`, `service_unavailable`. `details` is optional.
 
 ---
 
@@ -300,10 +305,12 @@ Only the ticket owner. Ticket must be `registered`; event must be published/post
   "period_secs": 15,
   "counter": 119721537,
   "token": "<ticket-id>:<64-hex-hmac>",
-  "expires_at": "2026-11-28T06:00:15Z",
+  "expires_at": "2026-11-28T06:00:30Z",
   "event": { "...EventBrief..." }
 }
 ```
+
+`expires_at` is the end of the next QR window, giving the client one full period of grace.
 
 ---
 
@@ -322,7 +329,8 @@ bytes). The message is the decimal counter as ASCII, with no padding. Always emi
   current token.
 - The gate accepts the current window and one adjacent window (±1) for clock skew.
 - The server verifies the HMAC against the scan timestamp when syncing; a stale but authentic code
-  (up to 10 minutes old) is reported as `expired`, a forged code/ticket mismatch as `invalid`.
+  (up to 40 windows, i.e. roughly 10 minutes at the default 15-second period) is reported as `expired`,
+  a forged code/ticket mismatch as `invalid`.
 - The secret is a bearer credential for that ticket. Store it with Android
   `EncryptedSharedPreferences`, never log it, and never include it in UI.
 
@@ -656,7 +664,7 @@ Latest 200 users, optional filters.
 
 ### `GET /api/v1/admin/organizers`
 
-Latest 200 organizers (system organizer first, then name).
+At most 200 organizers (system organizer first, then name).
 
 ### `POST /api/v1/admin/organizers`
 
@@ -687,7 +695,8 @@ Latest 50 ingestion runs (backend `sync_runs` table).
 
 ### `GET /api/v1/admin/stats`
 
-Counts for users, organizers, published events, active/attended tickets, interests, unread notifications.
+Counts for users, organizers, published/postponed events, active/attended tickets, interests, and unread
+notifications.
 
 ---
 

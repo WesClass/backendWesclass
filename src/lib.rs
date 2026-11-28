@@ -9,8 +9,12 @@ pub mod state;
 pub mod workers;
 
 use axum::Router;
+use axum::extract::Request;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
@@ -27,7 +31,31 @@ pub fn app(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(middleware::from_fn(envelope_routing_errors))
         .with_state(state)
+}
+
+/// Axum's built-in 404/405 responses have empty bodies. Replace only those
+/// responses with the standard API error envelope, preserving headers such as
+/// `Allow` and `x-request-id`.
+async fn envelope_routing_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) || response.headers().contains_key(CONTENT_TYPE)
+    {
+        return response;
+    }
+
+    let (code, message) = if status == StatusCode::METHOD_NOT_ALLOWED {
+        ("method_not_allowed", "Method not allowed for this route")
+    } else {
+        ("not_found", "Route not found")
+    };
+    let body = json!({ "error": { "code": code, "message": message } });
+    (status, axum::Json(body)).into_response()
 }
 
 fn cors_layer(state: &AppState) -> CorsLayer {

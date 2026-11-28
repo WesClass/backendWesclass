@@ -12,7 +12,7 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{Organizer, SyncRun, User, UserRole};
-use crate::routes::helpers::ensure_no_nul;
+use crate::routes::helpers::{ensure_no_nul, trim_optional};
 use crate::services::seoul::SeoulClient;
 use crate::services::weather;
 use crate::state::AppState;
@@ -166,6 +166,41 @@ async fn create_organizer(
             "name must be between 1 and 200 characters",
         ));
     }
+    for (value, field) in [
+        (
+            request.certification_number.as_deref(),
+            "certification_number",
+        ),
+        (request.support_email.as_deref(), "support_email"),
+        (request.support_phone.as_deref(), "support_phone"),
+    ] {
+        if let Some(value) = value {
+            ensure_no_nul(value, field)?;
+        }
+    }
+    let certification_number = trim_optional(request.certification_number.as_deref());
+    let support_email = trim_optional(request.support_email.as_deref());
+    let support_phone = trim_optional(request.support_phone.as_deref());
+    if let Some(email) = &support_email
+        && (!email.contains('@') || email.chars().count() > 320)
+    {
+        return Err(AppError::validation("support_email is not valid"));
+    }
+    if let Some(phone) = &support_phone
+        && phone.chars().count() > 40
+    {
+        return Err(AppError::validation(
+            "support_phone must be at most 40 characters",
+        ));
+    }
+    if let Some(certification) = &certification_number
+        && certification.chars().count() > 100
+    {
+        return Err(AppError::validation(
+            "certification_number must be at most 100 characters",
+        ));
+    }
+
     let organizer = sqlx::query_as::<_, Organizer>(
         r#"
         INSERT INTO organizers (name, certification_number, support_email, support_phone)
@@ -174,13 +209,9 @@ async fn create_organizer(
         "#,
     )
     .bind(name)
-    .bind(
-        request
-            .certification_number
-            .map(|value| value.trim().to_string()),
-    )
-    .bind(request.support_email.map(|value| value.trim().to_string()))
-    .bind(request.support_phone.map(|value| value.trim().to_string()))
+    .bind(certification_number)
+    .bind(support_email)
+    .bind(support_phone)
     .fetch_one(&state.db)
     .await?;
     Ok((StatusCode::CREATED, Json(organizer)))

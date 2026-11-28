@@ -630,6 +630,7 @@ async fn cancel_event(
         .filter(|reason| !reason.is_empty())
         .unwrap_or("Cancelled by organizer")
         .to_string();
+    crate::routes::helpers::ensure_no_nul(&reason, "reason")?;
     if reason.chars().count() > 500 {
         return Err(AppError::validation(
             "reason must be at most 500 characters",
@@ -644,19 +645,6 @@ async fn cancel_event(
     }
     if event.status == EventStatus::Ended {
         return Err(AppError::conflict("Ended events cannot be cancelled"));
-    }
-
-    let reason = request
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .unwrap_or("Cancelled by organizer")
-        .to_string();
-    if reason.chars().count() > 500 {
-        return Err(AppError::validation(
-            "reason must be at most 500 characters",
-        ));
     }
 
     sqlx::query("UPDATE events SET status = 'cancelled', updated_at = now() WHERE id = $1")
@@ -789,6 +777,10 @@ async fn add_staff(
 ) -> ApiResult<(StatusCode, Json<StaffRow>)> {
     let organizer_id = organizer_scope(&user)?;
     let email = request.email.trim().to_ascii_lowercase();
+    crate::routes::helpers::ensure_no_nul(&email, "email")?;
+    if email.is_empty() || !email.contains('@') || email.len() > 320 {
+        return Err(AppError::validation("A valid email is required"));
+    }
     let target = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(&state.db)
@@ -797,14 +789,17 @@ async fn add_staff(
             AppError::not_found("User not found; ask them to sign in to the app first")
         })?;
 
+    if target.id == user.id {
+        return Err(AppError::conflict("You cannot add yourself as staff"));
+    }
     if target.role == UserRole::Admin {
         return Err(AppError::conflict(
             "Admin accounts cannot be assigned as staff",
         ));
     }
-    if target.role == UserRole::Organizer && target.organizer_id != Some(organizer_id) {
+    if target.role == UserRole::Organizer {
         return Err(AppError::conflict(
-            "This user already belongs to another organizer",
+            "Organizer accounts cannot be assigned as staff",
         ));
     }
     if target.organizer_id.is_some() && target.organizer_id != Some(organizer_id) {

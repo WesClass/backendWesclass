@@ -250,6 +250,65 @@ async fn full_booking_and_ticketing_flow(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn cancel_reason_validation_rejects_nul_and_long_text(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "org-cancel@test.dev", "organizer").await;
+    let event = create_event(&router, &organizer, "free_open", 0, None).await;
+    let event_id = event["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/organizer/events/{event_id}/cancel"),
+        Some(&organizer),
+        Some(json!({ "reason": "bad\0reason" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "NUL reason: {body}"
+    );
+
+    let long_reason = "x".repeat(501);
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/organizer/events/{event_id}/cancel"),
+        Some(&organizer),
+        Some(json!({ "reason": long_reason })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "long reason: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/organizer/events/{event_id}"),
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "published", "event mutated: {body}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/organizer/events/{event_id}/cancel"),
+        Some(&organizer),
+        Some(json!({ "reason": "Weather emergency" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "valid cancel: {body}");
+    assert_eq!(body["status"], "cancelled");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn paid_booking_creates_payment_and_cancel_refunds(pool: PgPool) {
     let router = app(test_state(pool));
     let organizer = dev_login(&router, "organizer-paid@test.dev", "organizer").await;
@@ -564,6 +623,33 @@ async fn nul_inputs_are_rejected_and_device_tokens_cannot_be_stolen(pool: PgPool
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn unknown_routes_and_methods_use_the_error_envelope(pool: PgPool) {
+    let router = app(test_state(pool));
+
+    let (status, body) = call(&router, "GET", "/api/v1/nope", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    let (status, body) = call(&router, "GET", "/api/v1/events/", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    let (status, body) = call(&router, "PUT", "/api/v1/events", None, None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed")
+    );
+
+    let (status, body) = call(&router, "GET", "/nope", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn firebase_login_reports_missing_configuration(pool: PgPool) {
     let router = app(test_state(pool));
     let (status, body) = call(
@@ -594,6 +680,187 @@ async fn dev_admin_requires_allowlist(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "unexpected: {body}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn staff_add_rejects_self_invalid_and_nul_emails(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer_email = "staff-self@test.dev";
+    let organizer = dev_login(&router, organizer_email, "organizer").await;
+    let attendee = dev_login(&router, "staff-invalid@test.dev", "attendee").await;
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": organizer_email })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "self add: {body}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "not-an-email" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "bad email: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "empty email: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "nul@test.dev\0" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "NUL email: {body}"
+    );
+
+    // The organizer must retain organizer access after the rejected self-add.
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/organizer/events",
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "organizer demoted: {body}");
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "staff-invalid@test.dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "valid staff add: {body}");
+
+    // A ticketing staffer cannot be promoted to organizer through this route.
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "staff-invalid@test.dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "idempotent staff add: {body}");
+
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/ticketing/events",
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "staff access missing: {body}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_organizer_create_validates_optional_fields(pool: PgPool) {
+    let router = app(test_state(pool));
+    let admin = dev_login(&router, "admin@test.dev", "admin").await;
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/organizers",
+        Some(&admin),
+        Some(json!({ "name": "QA Bad Email Org", "support_email": "not-an-email" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "bad email: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/organizers",
+        Some(&admin),
+        Some(json!({ "name": "QA NUL Org", "support_email": "bad\0value" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "NUL email: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/organizers",
+        Some(&admin),
+        Some(json!({ "name": "QA NUL Phone Org", "support_phone": "bad\0phone" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "NUL phone: {body}"
+    );
+
+    let long_phone = "1".repeat(41);
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/organizers",
+        Some(&admin),
+        Some(json!({ "name": "QA Long Phone Org", "support_phone": long_phone })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "long phone: {body}"
+    );
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/api/v1/admin/organizers",
+        Some(&admin),
+        Some(json!({
+            "name": "QA Valid Org",
+            "support_email": "help@example.com",
+            "support_phone": "02-1234-5678",
+            "certification_number": "123-45-67890"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "valid organizer: {body}");
+    assert_eq!(body["support_email"], "help@example.com");
 }
 
 #[sqlx::test(migrations = "./migrations")]
