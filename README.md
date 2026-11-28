@@ -160,7 +160,11 @@ have not ended more than 30 days ago. The importer uses the `cultcode` query par
 
 ## Firebase
 
-See [`docs/FIREBASE_SETUP.md`](docs/FIREBASE_SETUP.md) for the full walkthrough. The short version:
+See [`docs/FIREBASE_SETUP.md`](docs/FIREBASE_SETUP.md) for the full walkthrough. The current Firebase
+project is **`mobdevfinpro`** (Android package `com.example.seoroute`); the generated
+`google-services.json` is at `firebase/google-services.json`.
+
+The short version:
 
 - Google login needs only `FIREBASE_PROJECT_ID`.
 - Push notifications need a Firebase service-account JSON:

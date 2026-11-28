@@ -1,0 +1,14 @@
+{
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "SeoRoute",
+        "supportEmail": "mikola.syabila@gmail.com",
+        "authorizedRedirectUris": [
+          "https://mobdevfinpro.firebaseapp.com/__/auth/handler",
+          "http://localhost"
+        ]
+      }
+    }
+  }
+}

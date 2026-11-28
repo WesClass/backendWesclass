@@ -13,3 +13,4 @@ firebase-service-account.json
 coverage/
 *.profraw
 pgdata/
+firebase/google-services.json

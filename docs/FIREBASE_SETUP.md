@@ -10,6 +10,19 @@ Firebase is used for two independent things:
 You can enable Authentication without FCM. Without FCM, notifications are still stored in the in-app
 inbox (`/api/v1/me/notifications`); only push delivery is disabled.
 
+## Current project
+
+| Item | Value |
+| --- | --- |
+| Firebase project ID | `mobdevfinpro` |
+| Android app | `SeoRoute Android` |
+| Package name | `com.example.seoroute` |
+| Firebase App ID | `1:943460087410:android:93bc42a741b3d150aa34eb` |
+| Google Sign-In | enabled via `firebase deploy --only auth` |
+| Android config file | `firebase/google-services.json` (gitignored; copy to the Android app module) |
+| Backend env | `FIREBASE_PROJECT_ID=mobdevfinpro` |
+| Pending | Android SHA-1/SHA-256 registration, FCM service-account JSON |
+
 ---
 
 ## 1. Create the Firebase project
