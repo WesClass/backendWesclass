@@ -12,7 +12,7 @@ use uuid::Uuid;
 const SOURCE: &str = "seoul_api";
 const SYSTEM_ORGANIZER_NAME: &str = "Seoul Metropolitan Government";
 const PAGE_SIZE: i64 = 1_000;
-const MAX_PAGES: i64 = 20;
+const MAX_PAGES: i64 = 50;
 const KST_OFFSET_SECS: i32 = 9 * 3_600;
 // "WESCLASS" as an advisory-lock id; stable across processes.
 const SYNC_LOCK_ID: i64 = 0x5745_5343_4C41_5353;
@@ -45,6 +45,10 @@ struct XmlRow {
     title: Option<String>,
     #[serde(rename = "DATE", default)]
     date: Option<String>,
+    #[serde(rename = "STRTDATE", default)]
+    strtdate: Option<String>,
+    #[serde(rename = "END_DATE", default)]
+    end_date: Option<String>,
     #[serde(rename = "PLACE", default)]
     place: Option<String>,
     #[serde(rename = "ORG_NAME", default)]
@@ -73,6 +77,8 @@ struct SeoulRow {
     guname: Option<String>,
     title: Option<String>,
     date: Option<String>,
+    strtdate: Option<String>,
+    end_date: Option<String>,
     place: Option<String>,
     org_name: Option<String>,
     use_trgt: Option<String>,
@@ -92,6 +98,8 @@ impl From<XmlRow> for SeoulRow {
             guname: row.guname,
             title: row.title,
             date: row.date,
+            strtdate: row.strtdate,
+            end_date: row.end_date,
             place: row.place,
             org_name: row.org_name,
             use_trgt: row.use_trgt,
@@ -362,6 +370,8 @@ fn parse_json_response(body: &str) -> Result<(Vec<SeoulRow>, i64)> {
             guname: json_string(row, "GUNAME"),
             title: json_string(row, "TITLE"),
             date: json_string(row, "DATE"),
+            strtdate: json_string(row, "STRTDATE"),
+            end_date: json_string(row, "END_DATE"),
             place: json_string(row, "PLACE"),
             org_name: json_string(row, "ORG_NAME"),
             use_trgt: json_string(row, "USE_TRGT"),
@@ -411,8 +421,18 @@ fn json_string(value: &JsonValue, key: &str) -> Option<String> {
 fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
     let title = clean_optional(row.title.as_deref())?;
     let date_raw = row.date.as_deref().unwrap_or_default().trim();
-    let (start_time, parsed_end) = parse_seoul_date_range(date_raw)?;
-    let end_time = parsed_end
+    let (fallback_start, fallback_end) = parse_seoul_date_range(date_raw)?;
+
+    let start_time = row
+        .strtdate
+        .as_deref()
+        .and_then(|value| parse_kst_datetime(value, false))
+        .unwrap_or(fallback_start);
+    let end_time = row
+        .end_date
+        .as_deref()
+        .and_then(parse_end_datetime)
+        .or_else(|| fallback_end.map(end_of_day_if_midnight))
         .filter(|end| *end > start_time)
         .unwrap_or(start_time + chrono::Duration::hours(4));
 
@@ -422,7 +442,9 @@ fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
 
     let place = clean_optional(row.place.as_deref());
     let org = clean_optional(row.org_name.as_deref());
-    let external_id = {
+    let homepage = clean_optional(row.hmpg_addr.as_deref())
+        .or_else(|| clean_optional(row.org_link.as_deref()));
+    let external_id = extract_cultcode(homepage.as_deref()).unwrap_or_else(|| {
         let mut hasher = Sha256::new();
         hasher.update(title.as_bytes());
         hasher.update(b"|");
@@ -432,7 +454,7 @@ fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
         hasher.update(b"|");
         hasher.update(org.as_deref().unwrap_or_default().as_bytes());
         hex::encode(hasher.finalize())
-    };
+    });
 
     let mut description_parts = Vec::new();
     if let Some(program) = clean_optional(row.program.as_deref()) {
@@ -483,8 +505,7 @@ fn normalize_row(row: &SeoulRow, now: DateTime<Utc>) -> Option<ImportedEvent> {
         start_time,
         end_time,
         poster_url: clean_optional(row.main_img.as_deref()),
-        homepage_url: clean_optional(row.hmpg_addr.as_deref())
-            .or_else(|| clean_optional(row.org_link.as_deref())),
+        homepage_url: homepage,
     })
 }
 
@@ -599,6 +620,30 @@ fn parse_kst_datetime(value: &str, end_of_day: bool) -> Option<DateTime<Utc>> {
         }
     }
     None
+}
+
+fn parse_end_datetime(value: &str) -> Option<DateTime<Utc>> {
+    parse_kst_datetime(value, false).map(end_of_day_if_midnight)
+}
+
+fn end_of_day_if_midnight(value: DateTime<Utc>) -> DateTime<Utc> {
+    let kst = FixedOffset::east_opt(KST_OFFSET_SECS).expect("KST offset is valid");
+    let local = value.with_timezone(&kst);
+    if local.time() == chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("valid time") {
+        value + chrono::Duration::days(1) - chrono::Duration::seconds(1)
+    } else {
+        value
+    }
+}
+
+fn extract_cultcode(url: Option<&str>) -> Option<String> {
+    let query = url?.split_once('?')?.1;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "cultcode")
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn parse_coordinates(lat: Option<&str>, lon: Option<&str>) -> (Option<f64>, Option<f64>) {
@@ -755,6 +800,23 @@ mod tests {
             event.end_time,
             event.start_time + chrono::Duration::days(3) - chrono::Duration::seconds(1)
         );
+    }
+
+    #[test]
+    fn extracts_cultcode_from_homepage() {
+        assert_eq!(
+            extract_cultcode(Some(
+                "https://culture.seoul.go.kr/culture/culture/cultureEvent/view.do?cultcode=160198&menuNo=200008"
+            )),
+            Some("160198".to_string())
+        );
+        assert_eq!(extract_cultcode(Some("https://example.com/no-query")), None);
+    }
+
+    #[test]
+    fn end_date_midnight_becomes_end_of_day() {
+        let end = parse_end_datetime("2027-02-28 00:00:00.0").unwrap();
+        assert_eq!(end.to_string(), "2027-02-28 14:59:59 UTC");
     }
 
     #[test]

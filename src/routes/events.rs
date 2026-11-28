@@ -85,7 +85,8 @@ async fn list_events(
             qb.push(" ORDER BY e.created_at DESC, e.id DESC");
         }
         _ => {
-            qb.push(" ORDER BY e.start_time ASC, e.id ASC");
+            // Ongoing multi-day exhibitions should appear near "now", before future events.
+            qb.push(" ORDER BY GREATEST(e.start_time, now()) ASC, e.end_time ASC, e.id ASC");
         }
     }
     qb.push(" LIMIT ").push_bind(per_page);

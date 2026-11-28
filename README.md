@@ -125,7 +125,7 @@ Copy `.env.example` to `.env`. All variables are read from the environment.
 | `ADMIN_EMAILS` | no | — | Comma-separated; auto-admin on Firebase login / allowed for dev admin |
 | `FIREBASE_PROJECT_ID` | for Google auth | — | Firebase audience/issuer validation |
 | `QR_PERIOD_SECS` | no | `15` | Dynamic QR rotation period (app must match) |
-| `SEOUL_OPEN_API_KEY` | for ingestion | — | Seoul Open Data Plaza key; sync disabled if empty |
+| `SEOUL_OPEN_API_KEY` | for ingestion | — | Seoul Open Data Plaza key for the `culturalEventInfo` dataset (`OA-23041`); sync disabled if empty |
 | `SEOUL_API_BASE` | no | `http://openapi.seoul.go.kr:8088` | |
 | `OPEN_METEO_BASE` | no | `https://api.open-meteo.com` | |
 | `RUN_WORKERS` | no | `true` | Disable background workers in tests/jobs |
@@ -138,6 +138,20 @@ Copy `.env.example` to `.env`. All variables are read from the environment.
 | `LOG_FORMAT` | no | `pretty` | `json` for production log collectors |
 
 `APP_ENV=production` refuses the default JWT secret and `DEV_AUTH_ENABLED=true`.
+
+### Seoul Open Data
+
+The project uses the **서울시 문화행사 정보** dataset (`OA-23041`) through the
+`culturalEventInfo` endpoint:
+
+```
+http://openapi.seoul.go.kr:8088/{SEOUL_OPEN_API_KEY}/json/culturalEventInfo/{start}/{end}/
+```
+
+The key is free from <https://data.seoul.go.kr/> (Open API → 인증키 신청). Put it in `.env` as
+`SEOUL_OPEN_API_KEY`; `.env` is gitignored. A full sync imports all pages and keeps only events that
+have not ended more than 30 days ago. The importer uses the `cultcode` query parameter in
+`HMPG_ADDR` as `external_id` when available, falling back to a hash of title/date/place/organizer.
 
 ---
 
