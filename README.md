@@ -97,6 +97,14 @@ curl -X POST http://localhost:8080/api/v1/auth/dev \
 - Firebase Email/Password accounts exist for all five demo emails. The shared test password is stored in
   `secrets/test-accounts.txt` (gitignored). Sign in with Firebase, then exchange the ID token at
   `/api/v1/auth/sync`; the seeded role and organizer are preserved.
+- Recreate everything with:
+  ```bash
+  ./scripts/seed_test_accounts.sh --reset
+  ```
+  The script seeds PostgreSQL, creates/updates the Firebase Email/Password users, verifies each role
+  through the running backend, and rewrites `secrets/test-accounts.txt`. Omit `--reset` to keep existing
+  demo data, or pass `--no-firebase` for database-only seeding. If `psql` is unavailable, start the
+  compose `db` service or set `PSQL_CONTAINER=<postgres-container>`.
 - For a new organizer/ticketing email, dev login creates a shared **WesClass Dev Organizer**.
 - Seeded rows have placeholder Firebase UIDs starting with `dev-`; dev login matches by email. A real
   Firebase login with a verified email adopts the placeholder UID on first sign-in. Accounts already
