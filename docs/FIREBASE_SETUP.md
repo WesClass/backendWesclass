@@ -19,6 +19,7 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
 | Package name | `com.example.seoroute` |
 | Firebase App ID | `1:943460087410:android:93bc42a741b3d150aa34eb` |
 | Google Sign-In | enabled via `firebase deploy --only auth` |
+| Email/Password Sign-In | enabled (`firebase.json` → `providers.emailPassword`) |
 | Android config file | `firebase/google-services.json` (gitignored; copy to the Android app module) |
 | Backend env | `FIREBASE_PROJECT_ID=mobdevfinpro`, `FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json` |
 | FCM service account | configured and verified (invalid test token was rejected/deleted) |
@@ -73,6 +74,42 @@ inbox (`/api/v1/me/notifications`); only push delivery is disabled.
      ```
 5. Make sure the Android app uses the Firebase `GoogleAuthProvider` / Credential Manager flow and
    obtains an **ID token**, not just an access token.
+
+### Enable Email/Password sign-in
+
+The demo project also enables Firebase Email/Password. It is declared in `firebase.json`:
+
+```json
+{ "auth": { "providers": { "emailPassword": true, "googleSignIn": { "...": "..." } } } }
+```
+
+Apply it with:
+
+```bash
+npx -y firebase-tools@latest deploy --only auth --project mobdevfinpro
+```
+
+Android flow:
+
+```kotlin
+FirebaseAuth.getInstance()
+    .signInWithEmailAndPassword(email, password)
+    .addOnSuccessListener { result ->
+        val user = result.user!!
+        if (!user.isEmailVerified) {
+            user.sendEmailVerification()
+            // Ask the user to verify, then reload the user and fetch a fresh token.
+        } else {
+            user.getIdToken(false).addOnSuccessListener { token ->
+                // POST /api/v1/auth/sync { "id_token": token.token }
+            }
+        }
+    }
+```
+
+The backend never receives the password. It requires `email_verified: true` in the Firebase token;
+unverified accounts receive `401` with `Firebase account email address is not verified`.
+
 
 The Android client sends the ID token to:
 

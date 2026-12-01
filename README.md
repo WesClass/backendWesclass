@@ -167,7 +167,7 @@ project is **`mobdevfinpro`** (Android package `com.example.seoroute`); the gene
 
 The short version:
 
-- Google login needs only `FIREBASE_PROJECT_ID`.
+- Firebase login (Google or email/password) needs only `FIREBASE_PROJECT_ID`. Both providers are enabled in the demo project; Firebase handles passwords, and the backend requires a verified email.
 - Push notifications need a Firebase service-account JSON:
   ```env
   FCM_SERVICE_ACCOUNT_PATH=./secrets/firebase-service-account.json

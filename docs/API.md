@@ -11,7 +11,7 @@ All bodies are JSON. Timestamps are RFC 3339 UTC; the client should display them
 
 ## Authentication
 
-### Firebase / Google login
+### Firebase login (Google or email/password)
 
 ```http
 POST /api/v1/auth/sync
@@ -21,7 +21,10 @@ Content-Type: application/json
 ```
 
 `/api/v1/auth/firebase` is an alias. The backend verifies the token against Google's JWKS, requires a
-verified email, and upserts the user by `firebase_uid`. A seeded demo row whose placeholder UID starts
+verified email, and upserts the user by `firebase_uid`. The endpoint is provider-agnostic: Google and
+Email/Password Firebase tokens both work. Password sign-in is handled by the Firebase SDK on the
+client; the backend never receives or stores the password. Unverified email/password accounts are
+rejected with `401` until the address is verified. A seeded demo row whose placeholder UID starts
 with `dev-` is adopted on first real login; an account already linked to a real Firebase UID returns
 `409` rather than being taken over by email match.
 
