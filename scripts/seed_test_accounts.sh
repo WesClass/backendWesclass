@@ -137,7 +137,7 @@ if [ -z "$PROJECT" ]; then
   exit 1
 fi
 
-PASSWORD="${TEST_ACCOUNT_PASSWORD:-WesClassTest123!}"
+PASSWORD="${TEST_ACCOUNT_PASSWORD:-GantiPasswordKuatKamu!}"
 BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:8080}"
 
 TMP_DIR="$(mktemp -d)"
