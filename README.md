@@ -94,6 +94,9 @@ curl -X POST http://localhost:8080/api/v1/auth/dev \
 ```
 
 - `admin@seoroute.example` must be listed in `ADMIN_EMAILS` (already the default in `.env.example`).
+- Firebase Email/Password accounts exist for all five demo emails. The shared test password is stored in
+  `secrets/test-accounts.txt` (gitignored). Sign in with Firebase, then exchange the ID token at
+  `/api/v1/auth/sync`; the seeded role and organizer are preserved.
 - For a new organizer/ticketing email, dev login creates a shared **WesClass Dev Organizer**.
 - Seeded rows have placeholder Firebase UIDs starting with `dev-`; dev login matches by email. A real
   Firebase login with a verified email adopts the placeholder UID on first sign-in. Accounts already
