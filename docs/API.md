@@ -194,7 +194,7 @@ Returns one event (including cancelled/ended events, so ticket history still wor
 
 ---
 
-## Interests (`free_open` only)
+## Interests (saved events)
 
 ### `POST /api/v1/events/{id}/interest`
 
@@ -204,7 +204,7 @@ Auth required. Idempotent.
 { "event_id": "...", "interested": true, "interested_count": 3 }
 ```
 
-Returns `409` for non-`free_open` or non-published events.
+Returns `409` for non-published events. Any access type can be saved.
 
 ### `DELETE /api/v1/events/{id}/interest`
 

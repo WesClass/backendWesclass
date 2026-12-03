@@ -24,7 +24,7 @@ additive migration is `20261128000001_ops.sql`, an internal `sync_runs` audit ta
 | --- | --- |
 | Identity | Firebase ID-token verification → local JWT; roles `attendee`, `organizer`, `ticketing`, `admin` |
 | Discovery | Filter/sort/paginate published Seoul events by access type, category, district, outdoor flag, date |
-| Interests | `free_open` events use an “Interested” button; no ticket/quota |
+| Interests | `free_open` events use an “Interested” button; any published event can be saved (heart); no ticket/quota |
 | Booking | `free_booking` / `paid` tickets with atomic quota decrement; simulated payments; cancel + refund |
 | Dynamic QR | `ticket_secret` + HMAC-SHA256 counter that rotates every 15 seconds |
 | Offline gate | Ticketing staff download the event's ticket secrets, validate QR offline, sync scans idempotently |

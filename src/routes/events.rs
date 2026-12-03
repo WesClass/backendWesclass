@@ -226,11 +226,6 @@ async fn add_interest(
     let event = fetch_event(&state.db, event_id)
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
-    if event.access_type != AccessType::FreeOpen {
-        return Err(AppError::conflict(
-            "Only free_open events use the interested button; book a ticket for this event",
-        ));
-    }
     if event.status != EventStatus::Published {
         return Err(AppError::conflict("This event is not open for interest"));
     }
