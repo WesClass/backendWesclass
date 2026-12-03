@@ -145,8 +145,9 @@ fn push_filters(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        qb.push(" AND e.category = ")
-            .push_bind(category.to_string());
+        qb.push(" AND e.category = ANY(")
+            .push_bind(category_values(category))
+            .push(")");
     }
     if let Some(access_type) = query.access_type {
         qb.push(" AND e.access_type = ").push_bind(access_type);
@@ -160,6 +161,33 @@ fn push_filters(
     if let Some(to) = to {
         qb.push(" AND e.start_time <= ").push_bind(to);
     }
+}
+
+// The app filters by 4 vibe labels; Seoul events store Korean CODENAMEs and seeds use older names.
+// shortcut: hardcoded Seoul CODENAME list, update it if Seoul adds new codes.
+fn category_values(label: &str) -> Vec<String> {
+    let values: &[&str] = match label {
+        "Music" => &[
+            "Music",
+            "Concert",
+            "콘서트",
+            "클래식",
+            "국악",
+            "독주/독창회",
+            "뮤지컬/오페라",
+        ],
+        "Art" => &["Art", "Exhibition", "전시/미술", "연극", "무용", "영화"],
+        "Festival" => &[
+            "Festival",
+            "축제-기타",
+            "축제-문화/예술",
+            "축제-시민화합",
+            "축제-전통/역사",
+        ],
+        "Outdoors" => &["Outdoors", "Sports", "축제-자연/경관", "축제-관광/체육"],
+        _ => return vec![label.to_string()],
+    };
+    values.iter().map(|value| value.to_string()).collect()
 }
 
 async fn get_event(
@@ -265,4 +293,16 @@ async fn remove_interest(
         .execute(&state.db)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::category_values;
+
+    #[test]
+    fn vibe_labels_cover_stored_categories() {
+        assert!(category_values("Music").contains(&"콘서트".to_string()));
+        assert!(category_values("Outdoors").contains(&"Sports".to_string()));
+        assert_eq!(category_values("Workshop"), vec!["Workshop".to_string()]);
+    }
 }
