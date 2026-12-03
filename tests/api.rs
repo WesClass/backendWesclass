@@ -435,6 +435,26 @@ async fn free_open_uses_interests_not_tickets(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn booking_events_can_be_saved(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "organizer-save@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-save@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(10)).await;
+    let event_id = event["id"].as_str().unwrap();
+
+    let (status, interest) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/events/{event_id}/interest"),
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save failed: {interest}");
+    assert_eq!(interest["interested_count"], 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn tampered_qr_is_recorded_as_invalid(pool: PgPool) {
     let router = app(test_state(pool));
     let organizer = dev_login(&router, "organizer-qr@test.dev", "organizer").await;
