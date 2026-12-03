@@ -537,16 +537,21 @@ async fn update_event(
         validate_url(Some(url), "homepage_url")?;
     }
 
+    // The app sends every field on each save, so compare with the stored event: attendees are only
+    // notified when something they care about actually changed.
     let notify = event.status != EventStatus::Cancelled
-        && (input.start_time.is_some()
-            || input.end_time.is_some()
-            || input.venue_name.is_some()
-            || input.district.is_some()
-            || input.latitude.is_some()
-            || input.longitude.is_some()
-            || input.is_outdoor.is_some()
-            || input.title.is_some()
-            || input.status == Some(EventStatus::Postponed));
+        && (input.start_time.is_some_and(|t| t != event.start_time)
+            || input.end_time.is_some_and(|t| t != event.end_time)
+            || title.as_deref().is_some_and(|v| v != event.title)
+            || venue_name.as_deref().is_some_and(|v| v != event.venue_name)
+            || district
+                .as_ref()
+                .is_some_and(|d| d.as_deref() != event.district.as_deref())
+            || (input.latitude.is_some()
+                && (input.latitude != event.latitude || input.longitude != event.longitude))
+            || input.is_outdoor.is_some_and(|v| v != event.is_outdoor)
+            || (input.status == Some(EventStatus::Postponed)
+                && event.status != EventStatus::Postponed));
 
     let mut qb = QueryBuilder::<Postgres>::new("UPDATE events SET updated_at = now()");
     if let Some(value) = &title {

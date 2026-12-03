@@ -1002,3 +1002,98 @@ async fn admin_can_assign_organizer_staff(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "role update failed: {updated}");
     assert_eq!(updated["role"], "organizer");
 }
+
+async fn count_notifications(router: &Router, token: &str, kind: &str) -> usize {
+    let (status, body) = call(router, "GET", "/api/v1/me/notifications", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "notifications failed: {body}");
+    body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == kind)
+        .count()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn event_update_notifies_only_when_details_change(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "org-notify@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-notify@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "free_booking", 0, Some(10)).await;
+    let event_id = event["id"].as_str().unwrap();
+    book_event(&router, &attendee, event_id).await;
+
+    // The app re-sends every field on save. Same values plus a new description: no notification.
+    let unchanged = json!({
+        "title": event["title"],
+        "description": "Only the description changed",
+        "venue_name": event["venue_name"],
+        "district": event["district"],
+        "latitude": event["latitude"],
+        "longitude": event["longitude"],
+        "is_outdoor": event["is_outdoor"],
+        "start_time": event["start_time"],
+        "end_time": event["end_time"],
+        "status": "published"
+    });
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/v1/organizer/events/{event_id}"),
+        Some(&organizer),
+        Some(unchanged),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update failed: {body}");
+    assert_eq!(
+        count_notifications(&router, &attendee, "event_updated").await,
+        0
+    );
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &format!("/api/v1/organizer/events/{event_id}"),
+        Some(&organizer),
+        Some(json!({ "title": "Moved to a new name" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update failed: {body}");
+    assert_eq!(
+        count_notifications(&router, &attendee, "event_updated").await,
+        1
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn geo_search_requires_login_and_server_key(pool: PgPool) {
+    let router = app(test_state(pool));
+    let (status, _) = call(&router, "GET", "/api/v1/geo/search?q=seoul", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Config::for_test() has no Kakao key, so the search is reported as unavailable.
+    let organizer = dev_login(&router, "org-geo@test.dev", "organizer").await;
+    let (status, body) = call(
+        &router,
+        "GET",
+        "/api/v1/geo/search?q=seoul",
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unexpected: {body}"
+    );
+
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/geo/search?q=%20",
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
