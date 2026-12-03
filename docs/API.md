@@ -161,7 +161,7 @@ Event and ticket status names in JSON are lowercase snake_case.
 | --- | --- |
 | `q` | Matches title, venue, district, description; max 200 characters |
 | `district` | Exact match; max 80 characters |
-| `category` | Exact match; max 80 characters |
+| `category` | Exact match; `Music`, `Art`, `Festival`, `Outdoors` also match their Seoul CODENAME and seed equivalents; max 80 characters |
 | `access_type` | `free_open`, `free_booking`, `paid` |
 | `is_outdoor` | `true` / `false` |
 | `from`, `to` | Date or RFC 3339; `YYYY-MM-DD` means KST start/end of day |
