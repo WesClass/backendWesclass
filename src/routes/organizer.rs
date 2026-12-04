@@ -1,7 +1,8 @@
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::{Postgres, QueryBuilder};
@@ -15,8 +16,8 @@ use crate::models::{
     TicketStatus, User, UserRole,
 };
 use crate::routes::helpers::{
-    EVENT_SELECT, load_owned_event, load_owned_event_for_update, offset, pagination, trim_optional,
-    trim_required,
+    EVENT_SELECT, load_owned_event, load_owned_event_for_update, offset, pagination,
+    sniff_image_type, trim_optional, trim_required,
 };
 use crate::services::notifications;
 use crate::state::AppState;
@@ -26,6 +27,7 @@ pub fn router() -> axum::Router<AppState> {
         .route("/organizer/profile", get(get_profile).put(upsert_profile))
         .route("/organizer/events", get(list_events).post(create_event))
         .route("/organizer/events/{id}", get(get_event).patch(update_event))
+        .route("/organizer/events/{id}/poster", put(upload_poster))
         .route("/organizer/events/{id}/cancel", post(cancel_event))
         .route("/organizer/events/{id}/attendees", get(list_attendees))
         .route("/organizer/staff", get(list_staff).post(add_staff))
@@ -899,4 +901,59 @@ async fn remove_staff(
         "organizer removed gate staff"
     );
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Cover image upload (bytes kept in event_posters, served by GET /events/{id}/poster)
+// ---------------------------------------------------------------------------
+const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+
+async fn upload_poster(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiPath(event_id): ApiPath<Uuid>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_event_manager(&user)?;
+    if body.len() > MAX_POSTER_BYTES {
+        return Err(AppError::validation("Cover image must be at most 2 MB"));
+    }
+    let content_type = sniff_image_type(&body)
+        .ok_or_else(|| AppError::validation("Cover image must be a JPEG, PNG or WEBP file"))?;
+
+    let mut tx = state.db.begin().await?;
+    let event = load_owned_event_for_update(&mut tx, &user, event_id).await?;
+    if matches!(event.status, EventStatus::Cancelled | EventStatus::Ended) {
+        return Err(AppError::conflict(
+            "Cancelled or ended events cannot be edited",
+        ));
+    }
+    let updated_at: DateTime<Utc> = sqlx::query_scalar(
+        r#"
+        INSERT INTO event_posters (event_id, content_type, data)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (event_id) DO UPDATE
+        SET content_type = EXCLUDED.content_type, data = EXCLUDED.data, updated_at = NOW()
+        RETURNING updated_at
+        "#,
+    )
+    .bind(event_id)
+    .bind(content_type)
+    .bind(body.as_ref())
+    .fetch_one(&mut *tx)
+    .await?;
+    // Relative URL so no public base URL is configured; ?v= changes with each upload to bust caches.
+    let poster_url = format!(
+        "/api/v1/events/{event_id}/poster?v={}",
+        updated_at.timestamp_millis()
+    );
+    sqlx::query("UPDATE events SET poster_url = $2 WHERE id = $1")
+        .bind(event_id)
+        .bind(&poster_url)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    tracing::info!(organizer_user_id = %user.id, event_id = %event_id, bytes = body.len(), "event poster uploaded");
+    Ok(Json(serde_json::json!({ "poster_url": poster_url })))
 }
