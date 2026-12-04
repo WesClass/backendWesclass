@@ -23,6 +23,7 @@ pub fn router() -> axum::Router<AppState> {
         .route("/events", get(list_events))
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/weather", get(get_event_weather))
+        .route("/events/{id}/poster", get(get_event_poster))
         .route(
             "/events/{id}/interest",
             post(add_interest).delete(remove_interest),
@@ -198,6 +199,33 @@ async fn get_event(
         .await?
         .ok_or_else(|| AppError::not_found("Event not found"))?;
     Ok(Json(event))
+}
+
+/// Uploaded cover image. Public like the event itself; the URL carries ?v= so it can be cached.
+async fn get_event_poster(
+    State(state): State<AppState>,
+    ApiPath(event_id): ApiPath<Uuid>,
+) -> ApiResult<impl axum::response::IntoResponse> {
+    let (content_type, data): (String, Vec<u8>) =
+        sqlx::query_as("SELECT content_type, data FROM event_posters WHERE event_id = $1")
+            .bind(event_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::not_found("Event has no uploaded poster"))?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=86400".to_string(),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
+            ),
+        ],
+        data,
+    ))
 }
 
 async fn get_event_weather(

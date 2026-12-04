@@ -1323,3 +1323,75 @@ async fn admin_cannot_move_user_between_agencies(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "silent move allowed: {body}");
 }
+
+async fn put_poster(
+    router: &Router,
+    token: &str,
+    event_id: &str,
+    bytes: &'static [u8],
+) -> StatusCode {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/organizer/events/{event_id}/poster"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(CONTENT_TYPE, "image/png")
+        .body(Body::from(bytes))
+        .expect("valid request");
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router response")
+        .status()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn organizer_uploads_and_serves_event_poster(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "organizer-poster@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-poster@test.dev", "attendee").await;
+    let event = create_event(&router, &organizer, "free_open", 0, None).await;
+    let event_id = event["id"].as_str().unwrap();
+    let png: &'static [u8] = b"\x89PNG\r\n\x1a\nnot-a-full-png-but-has-the-magic";
+
+    assert_eq!(
+        put_poster(&router, &attendee, event_id, png).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        put_poster(&router, &organizer, event_id, b"<svg onload=alert(1)>")
+            .await
+            .is_client_error()
+    );
+    assert_eq!(
+        put_poster(&router, &organizer, event_id, png).await,
+        StatusCode::OK
+    );
+
+    let (status, event) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/events/{event_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let poster_url = event["poster_url"].as_str().expect("poster_url set");
+    assert!(poster_url.starts_with(&format!("/api/v1/events/{event_id}/poster?v=")));
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(poster_url)
+                .body(Body::empty())
+                .expect("valid request"),
+        )
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_TYPE], "image/png");
+    let served = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(served.as_ref(), png);
+}
