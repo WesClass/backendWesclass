@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
-use crate::models::{DeviceTokenView, Notification, Organizer, User};
+use crate::models::{DeviceTokenView, Notification, Organizer, User, UserRole};
 use crate::routes::helpers::{ensure_no_nul, fetch_organizer};
 use crate::services::notifications;
 use crate::state::AppState;
@@ -25,6 +25,37 @@ pub fn router() -> axum::Router<AppState> {
         )
         .route("/me/notifications", get(list_notifications))
         .route("/me/notifications/{id}/read", post(mark_notification_read))
+        .route("/me/leave-organizer", post(leave_organizer))
+}
+
+/// Gate staff are added by an organizer without being asked first, so they can always leave and
+/// become a normal attendee again. Organizers ask an admin instead (they own the agency's events).
+async fn leave_organizer(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<User>> {
+    if user.role != UserRole::Ticketing {
+        return Err(AppError::conflict(
+            "Only gate staff can leave an organizer here. Organizers ask an admin to remove their access.",
+        ));
+    }
+    let updated = sqlx::query_as::<_, User>(
+        r#"
+        UPDATE users
+        SET role = 'attendee', organizer_id = NULL, updated_at = now()
+        WHERE id = $1
+        RETURNING *
+        "#,
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    tracing::info!(
+        user_id = %user.id,
+        organizer_id = ?user.organizer_id,
+        "gate staff left their organizer"
+    );
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Serialize)]

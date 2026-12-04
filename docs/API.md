@@ -277,10 +277,18 @@ Alias: `DELETE /api/v1/me/bookings/{id}`.
 Cancels a `registered` ticket, increments `remaining_capacity`, refunds a successful simulated payment,
 and writes a `general` notification. Returns `204`.
 
-### `GET /api/v1/me/tickets?page=1&per_page=20`
+### `GET /api/v1/me/tickets?page=1&per_page=20&scope=upcoming`
 
-Paginated `TicketView`s for the current user, newest booking first. Includes cancelled/attended history.
-`GET /api/v1/me/bookings` is an alias.
+Paginated `TicketView`s for the current user. Without `scope`: every ticket, newest booking first,
+including cancelled/attended history. With `scope` (the My Tickets tabs):
+
+| `scope` | Tickets | Order |
+|---|---|---|
+| `upcoming` | registered, event not cancelled/ended and not over yet | event start, soonest first |
+| `past` | not cancelled, and attended or the event ended/is over | event end, latest first |
+| `cancelled` | ticket or event cancelled | newest booking first |
+
+Any other `scope` returns `422`. `GET /api/v1/me/bookings` is an alias.
 
 ### `GET /api/v1/me/dashboard`
 
@@ -404,6 +412,17 @@ Returns `204`.
 ### `POST /api/v1/me/notifications/{id}/read`
 
 Marks read; returns `204`. Idempotent.
+
+### `POST /api/v1/me/leave-organizer`
+
+Gate staff (`ticketing`) leave their organizer and become `attendee` again; returns the updated `User`.
+Other roles get `409` (organizers ask an admin to remove their access).
+
+### `GET /api/v1/geo/search?q=seoul%20plaza`
+
+Signed-in users. Venue/address search through Kakao Local (the server holds `KAKAO_REST_API_KEY`).
+Returns `[{ "name", "address", "district", "latitude", "longitude" }]`; `503` when the key is not
+configured, `422` for an empty or over-100-character `q`.
 
 ---
 
@@ -532,7 +551,8 @@ Lists organizer and ticketing accounts belonging to the organizer.
 ```
 
 The user must already exist (signed in once) and must not belong to another organizer or be an admin.
-Sets their role to `ticketing` for this organizer. Returns `201`.
+Sets their role to `ticketing` for this organizer and sends them a `general` notification (inbox + push)
+naming the organizer, so they can leave with `POST /me/leave-organizer` if they don't know it. Returns `201`.
 
 ### `DELETE /api/v1/organizer/staff/{user_id}`
 
@@ -660,10 +680,13 @@ Requires `admin`.
 
 `organizer_id` is required for `organizer`/`ticketing` unless the target already belongs to an organizer;
 it must be null/omitted for `attendee`/`admin`. Admins cannot remove their own admin role.
+A user who already belongs to a different organizer returns `409`: remove their access first, so nobody
+is moved between agencies silently. Every change is logged (admin, target, old and new role).
 
-### `GET /api/v1/admin/users?role=ticketing&organizer_id=...`
+### `GET /api/v1/admin/users?q=kim&role=ticketing&organizer_id=...&page=1&per_page=20`
 
-Latest 200 users, optional filters.
+Admin only. Paginated `Page<User>`, newest first. `q` matches part of the email or name
+(case-insensitive, 2–100 characters, `%`/`_` matched literally); `role` and `organizer_id` filter.
 
 ### `GET /api/v1/admin/organizers`
 

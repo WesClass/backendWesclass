@@ -11,8 +11,8 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{
-    AccessType, AttendeeRow, Event, EventStatus, Organizer, Page, StaffRow, TicketStatus, User,
-    UserRole,
+    AccessType, AttendeeRow, Event, EventStatus, NotificationType, Organizer, Page, StaffRow,
+    TicketStatus, User, UserRole,
 };
 use crate::routes::helpers::{
     EVENT_SELECT, load_owned_event, load_owned_event_for_update, offset, pagination, trim_optional,
@@ -813,6 +813,7 @@ async fn add_staff(
         ));
     }
 
+    let mut tx = state.db.begin().await?;
     let staff = sqlx::query_as::<_, StaffRow>(
         r#"
         UPDATE users
@@ -823,8 +824,46 @@ async fn add_staff(
     )
     .bind(target.id)
     .bind(organizer_id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+
+    // Staff are added without asking them first, so tell them who did it and how to leave.
+    let organizer_name: String = sqlx::query_scalar("SELECT name FROM organizers WHERE id = $1")
+        .bind(organizer_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let title = "You were added as gate staff".to_string();
+    let body = format!(
+        "{organizer_name} added you as gate staff. Don't know them? Open SeoRoute and tap \"Leave staff role\"."
+    );
+    notifications::insert_one(
+        &mut tx,
+        target.id,
+        None,
+        NotificationType::General,
+        &title,
+        &body,
+    )
+    .await?;
+    tx.commit().await?;
+
+    tracing::info!(
+        organizer_user_id = %user.id,
+        organizer_id = %organizer_id,
+        target_id = %target.id,
+        old_role = ?target.role,
+        "organizer added gate staff"
+    );
+    notifications::spawn_push(
+        state.clone(),
+        notifications::NotificationBatch {
+            user_ids: vec![target.id],
+            title,
+            body,
+        },
+        "general",
+        None,
+    );
     Ok((StatusCode::CREATED, Json(staff)))
 }
 
@@ -853,5 +892,11 @@ async fn remove_staff(
     .bind(staff_id)
     .execute(&state.db)
     .await?;
+    tracing::info!(
+        organizer_user_id = %user.id,
+        organizer_id = %organizer_id,
+        target_id = %staff_id,
+        "organizer removed gate staff"
+    );
     Ok(StatusCode::NO_CONTENT)
 }

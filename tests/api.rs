@@ -1097,3 +1097,229 @@ async fn geo_search_requires_login_and_server_key(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn my_tickets_scope_splits_upcoming_and_cancelled(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "org-scope@test.dev", "organizer").await;
+    let attendee = dev_login(&router, "attendee-scope@test.dev", "attendee").await;
+    let active = create_event(&router, &organizer, "free_booking", 0, Some(10)).await;
+    let doomed = create_event(&router, &organizer, "free_booking", 0, Some(10)).await;
+    let active_ticket = book_event(&router, &attendee, active["id"].as_str().unwrap()).await;
+    let doomed_ticket = book_event(&router, &attendee, doomed["id"].as_str().unwrap()).await;
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!(
+            "/api/v1/organizer/events/{}/cancel",
+            doomed["id"].as_str().unwrap()
+        ),
+        Some(&organizer),
+        Some(json!({ "reason": "Venue closed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cancel failed: {body}");
+
+    for (scope, expected) in [
+        ("upcoming", Some(&active_ticket["id"])),
+        ("cancelled", Some(&doomed_ticket["id"])),
+        ("past", None),
+    ] {
+        let (status, page) = call(
+            &router,
+            "GET",
+            &format!("/api/v1/me/tickets?scope={scope}"),
+            Some(&attendee),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{scope}: {page}");
+        let ids: Vec<&Value> = page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["id"])
+            .collect();
+        match expected {
+            Some(id) => assert_eq!(ids, vec![id], "{scope}"),
+            None => assert!(ids.is_empty(), "{scope}: {page}"),
+        }
+        assert_eq!(page["meta"]["total"], ids.len(), "{scope}");
+    }
+
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/me/tickets?scope=later",
+        Some(&attendee),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_user_search_is_admin_only_and_paged(pool: PgPool) {
+    let router = app(test_state(pool));
+    dev_login(&router, "findme.person@test.dev", "attendee").await;
+    let organizer = dev_login(&router, "org-search@test.dev", "organizer").await;
+    let admin = dev_login(&router, "admin@test.dev", "admin").await;
+
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/users?q=findme",
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, page) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/users?q=FINDME",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "search failed: {page}");
+    let emails: Vec<&str> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|user| user["email"].as_str())
+        .collect();
+    assert_eq!(emails, vec!["findme.person@test.dev"]);
+    assert!(page["data"][0].get("firebase_uid").is_none());
+
+    // LIKE wildcards are matched literally, not as "everything".
+    let (status, page) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/users?q=%25%25",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["meta"]["total"], 0);
+
+    let (status, _) = call(
+        &router,
+        "GET",
+        "/api/v1/admin/users?q=f",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn added_staff_is_told_and_can_leave(pool: PgPool) {
+    let router = app(test_state(pool));
+    let organizer = dev_login(&router, "org-leave@test.dev", "organizer").await;
+    let person = dev_login(&router, "person-leave@test.dev", "attendee").await;
+
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/me/leave-organizer",
+        Some(&person),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "attendees have nothing to leave"
+    );
+
+    let (status, added) = call(
+        &router,
+        "POST",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        Some(json!({ "email": "person-leave@test.dev" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "staff add failed: {added}");
+    assert_eq!(count_notifications(&router, &person, "general").await, 1);
+
+    let (status, me) = call(
+        &router,
+        "POST",
+        "/api/v1/me/leave-organizer",
+        Some(&person),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "leave failed: {me}");
+    assert_eq!(me["role"], "attendee");
+    assert!(me["organizer_id"].is_null());
+
+    let (status, staff) = call(
+        &router,
+        "GET",
+        "/api/v1/organizer/staff",
+        Some(&organizer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        staff
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["email"] != "person-leave@test.dev")
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_cannot_move_user_between_agencies(pool: PgPool) {
+    let router = app(test_state(pool.clone()));
+    let admin = dev_login(&router, "admin@test.dev", "admin").await;
+    dev_login(&router, "mover@test.dev", "attendee").await;
+    let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind("mover@test.dev")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let mut agencies = Vec::new();
+    for name in ["Agency A", "Agency B"] {
+        let (status, body) = call(
+            &router,
+            "POST",
+            "/api/v1/admin/organizers",
+            Some(&admin),
+            Some(json!({ "name": name })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "agency failed: {body}");
+        agencies.push(body["id"].as_str().unwrap().to_string());
+    }
+
+    let role_uri = format!("/api/v1/admin/users/{user_id}/role");
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &role_uri,
+        Some(&admin),
+        Some(json!({ "role": "organizer", "organizer_id": agencies[0] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "assign failed: {body}");
+
+    let (status, body) = call(
+        &router,
+        "PATCH",
+        &role_uri,
+        Some(&admin),
+        Some(json!({ "role": "organizer", "organizer_id": agencies[1] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "silent move allowed: {body}");
+}

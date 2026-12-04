@@ -223,6 +223,34 @@ async fn cancel_ticket(
 struct PageQuery {
     page: Option<i64>,
     per_page: Option<i64>,
+    /// `upcoming`, `past` or `cancelled` (the My Tickets tabs). Omitted: every ticket, newest booking first.
+    scope: Option<String>,
+}
+
+/// Extra WHERE clause and ORDER BY for each My Tickets tab, matching the app's former local filter:
+/// cancelled = ticket or event cancelled; past = otherwise attended, ended or already over;
+/// upcoming = everything else, soonest first. Static SQL only, never user input.
+fn ticket_scope_sql(scope: Option<&str>) -> ApiResult<(&'static str, &'static str)> {
+    match scope.map(str::trim).filter(|scope| !scope.is_empty()) {
+        None => Ok(("", "t.booked_at DESC")),
+        Some("cancelled") => Ok((
+            " AND (t.status = 'cancelled' OR e.status = 'cancelled')",
+            "t.booked_at DESC",
+        )),
+        Some("past") => Ok((
+            " AND t.status <> 'cancelled' AND e.status <> 'cancelled' \
+              AND (t.status = 'attended' OR e.status = 'ended' OR e.end_time <= now())",
+            "e.end_time DESC",
+        )),
+        Some("upcoming") => Ok((
+            " AND t.status = 'registered' AND e.status NOT IN ('cancelled', 'ended') \
+              AND e.end_time > now()",
+            "e.start_time ASC",
+        )),
+        Some(_) => Err(AppError::validation(
+            "scope must be one of upcoming, past, cancelled",
+        )),
+    }
 }
 
 async fn list_tickets(
@@ -231,18 +259,22 @@ async fn list_tickets(
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<TicketView>>> {
     let (page, per_page) = pagination(query.page, query.per_page);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_one(&state.db)
-        .await?;
-    let tickets = sqlx::query_as::<_, Ticket>(
+    let (scope_filter, order_by) = ticket_scope_sql(query.scope.as_deref())?;
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM tickets t JOIN events e ON e.id = t.event_id WHERE t.user_id = $1{scope_filter}"
+    ))
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    let tickets = sqlx::query_as::<_, Ticket>(&format!(
         r#"
-        SELECT * FROM tickets
-        WHERE user_id = $1
-        ORDER BY booked_at DESC
+        SELECT t.* FROM tickets t
+        JOIN events e ON e.id = t.event_id
+        WHERE t.user_id = $1{scope_filter}
+        ORDER BY {order_by}, t.id
         LIMIT $2 OFFSET $3
-        "#,
-    )
+        "#
+    ))
     .bind(user.id)
     .bind(per_page)
     .bind(offset(page, per_page))
