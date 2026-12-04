@@ -56,20 +56,20 @@ async fn exchange_firebase(
         .await?;
 
     let user = if let Some(existing) = existing_by_uid {
+        // Name and photo are user-owned once the account exists (PATCH /me); only the
+        // first sign-in seeds them from the Firebase token, so re-login never reverts edits.
         sqlx::query_as::<_, User>(
             r#"
             UPDATE users
             SET email = $2,
-                name = $3,
-                photo_url = COALESCE($4, photo_url),
                 last_login_at = now(),
                 is_active = TRUE,
                 role = CASE
-                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN 'admin'
+                    WHEN role = 'attendee' AND $2 = ANY($3::text[]) THEN 'admin'
                     ELSE role
                 END,
                 organizer_id = CASE
-                    WHEN role = 'attendee' AND $2 = ANY($5::text[]) THEN NULL
+                    WHEN role = 'attendee' AND $2 = ANY($3::text[]) THEN NULL
                     ELSE organizer_id
                 END,
                 updated_at = now()
@@ -79,8 +79,6 @@ async fn exchange_firebase(
         )
         .bind(existing.id)
         .bind(&identity.email)
-        .bind(&identity.display_name)
-        .bind(&identity.photo_url)
         .bind(&state.config.admin_emails)
         .fetch_one(&state.db)
         .await?

@@ -222,6 +222,37 @@ mod tests {
         );
     }
 
+    /// Shared fixture with the Android app's `DynamicQrTokenTest`: if both sides produce this exact
+    /// code, a QR generated on the phone is accepted at the gate.
+    const FIXTURE_SECRET: &str = "seoroute-test-secret";
+    const FIXTURE_UNIX: i64 = 1_764_000_000;
+    const FIXTURE_CODE: &str = "6ca934d09b5c5647ec8c50543bc76c89fd6540c69fe4d4909b8c4858766f569f";
+
+    #[test]
+    fn matches_android_qr_fixture() {
+        let at = DateTime::from_timestamp(FIXTURE_UNIX, 0).unwrap();
+        assert_eq!(counter_at(at, PERIOD), 117_600_000);
+        assert_eq!(code_for(FIXTURE_SECRET, 117_600_000), FIXTURE_CODE);
+
+        let ticket_id = Uuid::nil();
+        let token = format!("{ticket_id}:{FIXTURE_CODE}");
+        assert_eq!(token_for(ticket_id, FIXTURE_SECRET, at, PERIOD), token);
+        assert!(matches!(
+            verify_token(&token, ticket_id, FIXTURE_SECRET, at, PERIOD),
+            QrCheck::Valid { .. }
+        ));
+        let next_window = at + chrono::Duration::seconds(PERIOD);
+        assert!(matches!(
+            verify_token(&token, ticket_id, FIXTURE_SECRET, next_window, PERIOD),
+            QrCheck::Valid { .. }
+        ));
+        let stale = at + chrono::Duration::seconds(PERIOD * 5);
+        assert_eq!(
+            verify_token(&token, ticket_id, FIXTURE_SECRET, stale, PERIOD),
+            QrCheck::Expired
+        );
+    }
+
     #[test]
     fn secret_is_32_bytes_hex() {
         let secret = generate_ticket_secret();

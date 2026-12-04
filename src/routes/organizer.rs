@@ -11,8 +11,8 @@ use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::models::{
-    AccessType, AttendeeRow, Event, EventStatus, Organizer, Page, StaffRow, TicketStatus, User,
-    UserRole,
+    AccessType, AttendeeRow, Event, EventStatus, NotificationType, Organizer, Page, StaffRow,
+    TicketStatus, User, UserRole,
 };
 use crate::routes::helpers::{
     EVENT_SELECT, load_owned_event, load_owned_event_for_update, offset, pagination, trim_optional,
@@ -537,16 +537,21 @@ async fn update_event(
         validate_url(Some(url), "homepage_url")?;
     }
 
+    // The app sends every field on each save, so compare with the stored event: attendees are only
+    // notified when something they care about actually changed.
     let notify = event.status != EventStatus::Cancelled
-        && (input.start_time.is_some()
-            || input.end_time.is_some()
-            || input.venue_name.is_some()
-            || input.district.is_some()
-            || input.latitude.is_some()
-            || input.longitude.is_some()
-            || input.is_outdoor.is_some()
-            || input.title.is_some()
-            || input.status == Some(EventStatus::Postponed));
+        && (input.start_time.is_some_and(|t| t != event.start_time)
+            || input.end_time.is_some_and(|t| t != event.end_time)
+            || title.as_deref().is_some_and(|v| v != event.title)
+            || venue_name.as_deref().is_some_and(|v| v != event.venue_name)
+            || district
+                .as_ref()
+                .is_some_and(|d| d.as_deref() != event.district.as_deref())
+            || (input.latitude.is_some()
+                && (input.latitude != event.latitude || input.longitude != event.longitude))
+            || input.is_outdoor.is_some_and(|v| v != event.is_outdoor)
+            || (input.status == Some(EventStatus::Postponed)
+                && event.status != EventStatus::Postponed));
 
     let mut qb = QueryBuilder::<Postgres>::new("UPDATE events SET updated_at = now()");
     if let Some(value) = &title {
@@ -808,6 +813,7 @@ async fn add_staff(
         ));
     }
 
+    let mut tx = state.db.begin().await?;
     let staff = sqlx::query_as::<_, StaffRow>(
         r#"
         UPDATE users
@@ -818,8 +824,46 @@ async fn add_staff(
     )
     .bind(target.id)
     .bind(organizer_id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+
+    // Staff are added without asking them first, so tell them who did it and how to leave.
+    let organizer_name: String = sqlx::query_scalar("SELECT name FROM organizers WHERE id = $1")
+        .bind(organizer_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let title = "You were added as gate staff".to_string();
+    let body = format!(
+        "{organizer_name} added you as gate staff. Don't know them? Open SeoRoute and tap \"Leave staff role\"."
+    );
+    notifications::insert_one(
+        &mut tx,
+        target.id,
+        None,
+        NotificationType::General,
+        &title,
+        &body,
+    )
+    .await?;
+    tx.commit().await?;
+
+    tracing::info!(
+        organizer_user_id = %user.id,
+        organizer_id = %organizer_id,
+        target_id = %target.id,
+        old_role = ?target.role,
+        "organizer added gate staff"
+    );
+    notifications::spawn_push(
+        state.clone(),
+        notifications::NotificationBatch {
+            user_ids: vec![target.id],
+            title,
+            body,
+        },
+        "general",
+        None,
+    );
     Ok((StatusCode::CREATED, Json(staff)))
 }
 
@@ -848,5 +892,11 @@ async fn remove_staff(
     .bind(staff_id)
     .execute(&state.db)
     .await?;
+    tracing::info!(
+        organizer_user_id = %user.id,
+        organizer_id = %organizer_id,
+        target_id = %staff_id,
+        "organizer removed gate staff"
+    );
     Ok(StatusCode::NO_CONTENT)
 }

@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::auth::extractors::CurrentUser;
 use crate::error::{ApiResult, AppError};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
-use crate::models::{Organizer, SyncRun, User, UserRole};
-use crate::routes::helpers::{ensure_no_nul, trim_optional};
+use crate::models::{Organizer, Page, SyncRun, User, UserRole};
+use crate::routes::helpers::{ensure_no_nul, escape_like, offset, pagination, trim_optional};
 use crate::services::seoul::SeoulClient;
 use crate::services::weather;
 use crate::state::AppState;
@@ -64,6 +64,15 @@ async fn update_role(
 
     let organizer_id = match request.role {
         UserRole::Organizer | UserRole::Ticketing => {
+            // Never move someone between agencies silently: their current agency must remove
+            // them first (organizer: admin "Remove access"; staff: the organizer or "Leave").
+            if let (Some(current), Some(requested)) = (target.organizer_id, request.organizer_id)
+                && current != requested
+            {
+                return Err(AppError::conflict(
+                    "This user already belongs to another organizer. Remove their access first.",
+                ));
+            }
             let organizer_id = request
                 .organizer_id
                 .or(target.organizer_id)
@@ -105,6 +114,15 @@ async fn update_role(
     .bind(organizer_id)
     .fetch_one(&state.db)
     .await?;
+    tracing::info!(
+        admin_id = %admin.id,
+        target_id = %user_id,
+        old_role = ?target.role,
+        new_role = ?updated.role,
+        old_organizer_id = ?target.organizer_id,
+        new_organizer_id = ?updated.organizer_id,
+        "admin changed user role"
+    );
     Ok(Json(updated))
 }
 
@@ -112,24 +130,69 @@ async fn update_role(
 struct UserQuery {
     role: Option<UserRole>,
     organizer_id: Option<Uuid>,
+    /// Part of an email or name. Admin-only, at least 2 characters.
+    q: Option<String>,
+    page: Option<i64>,
+    per_page: Option<i64>,
 }
 
-async fn list_users(
-    State(state): State<AppState>,
-    CurrentUser(admin): CurrentUser,
-    ApiQuery(query): ApiQuery<UserQuery>,
-) -> ApiResult<Json<Vec<User>>> {
-    require_admin(&admin)?;
-    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT * FROM users WHERE 1=1");
+const MIN_USER_QUERY_CHARS: usize = 2;
+const MAX_USER_QUERY_CHARS: usize = 100;
+
+fn push_user_filters(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>,
+    query: &UserQuery,
+    pattern: Option<&str>,
+) {
     if let Some(role) = query.role {
         qb.push(" AND role = ").push_bind(role);
     }
     if let Some(organizer_id) = query.organizer_id {
         qb.push(" AND organizer_id = ").push_bind(organizer_id);
     }
-    qb.push(" ORDER BY created_at DESC LIMIT 200");
+    if let Some(pattern) = pattern {
+        qb.push(" AND (email ILIKE ")
+            .push_bind(pattern.to_string())
+            .push(" ESCAPE '\\' OR name ILIKE ")
+            .push_bind(pattern.to_string())
+            .push(" ESCAPE '\\')");
+    }
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    CurrentUser(admin): CurrentUser,
+    ApiQuery(query): ApiQuery<UserQuery>,
+) -> ApiResult<Json<Page<User>>> {
+    require_admin(&admin)?;
+    let (page, per_page) = pagination(query.page, query.per_page);
+    let pattern = match query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            ensure_no_nul(q, "q")?;
+            let chars = q.chars().count();
+            if !(MIN_USER_QUERY_CHARS..=MAX_USER_QUERY_CHARS).contains(&chars) {
+                return Err(AppError::validation(format!(
+                    "q must be between {MIN_USER_QUERY_CHARS} and {MAX_USER_QUERY_CHARS} characters"
+                )));
+            }
+            Some(format!("%{}%", escape_like(q)))
+        }
+        None => None,
+    };
+
+    let mut count =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) FROM users WHERE 1=1");
+    push_user_filters(&mut count, &query, pattern.as_deref());
+    let total: i64 = count.build_query_scalar().fetch_one(&state.db).await?;
+
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT * FROM users WHERE 1=1");
+    push_user_filters(&mut qb, &query, pattern.as_deref());
+    qb.push(" ORDER BY created_at DESC, id LIMIT ")
+        .push_bind(per_page)
+        .push(" OFFSET ")
+        .push_bind(offset(page, per_page));
     let users = qb.build_query_as::<User>().fetch_all(&state.db).await?;
-    Ok(Json(users))
+    Ok(Json(Page::new(users, page, per_page, total)))
 }
 
 async fn list_organizers(
